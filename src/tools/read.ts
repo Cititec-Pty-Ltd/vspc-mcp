@@ -3,10 +3,10 @@ import type { FilterExpression } from '../types.js';
 import { VspcApiError } from '../types.js';
 import { JOB_SOURCES, RESULT_STATUSES, companyFilter, findFailedJobs, groupFailures, jobBelongsTo, jobCompanyFilter, jobCompanyUid, statusFilter } from './jobs.js';
 import type { FailedJobsResult, JobSource } from './jobs.js';
-import { LookupLog, Names, agentNames, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
+import { LookupLog, Names, SLOW_CACHE_TTL_MS, agentNames, cachedAll, cachedValue, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
 import type { ErrorInfo } from './lookups.js';
 import type { ParamSpec, ReadSpec } from './spec.js';
-import { hoursAgo, oneLine, pick, timeOf } from './shared.js';
+import { InputError, hoursAgo, oneLine, pick, timeOf } from './shared.js';
 
 // --- Shared parameters ------------------------------------------------------------------------
 
@@ -78,6 +78,35 @@ function lookupErrorsOf(r: FailedJobsResult, log?: LookupLog): Record<string, un
   const all = [...(r.lookupErrors ?? []), ...(log?.report().lookupErrors ?? [])];
   return all.length ? { lookupErrors: all } : {};
 }
+
+/** X-Client-Version for the endpoints added in REST API 3.7 (VSPC 9.3): VDC Vault, VDC usage, labels. */
+const API_3_7 = '3.7';
+
+/** A 3.7 endpoint refused by an older console (400/404) gets a hint saying why. */
+async function needs37<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } catch (err) {
+    if (err instanceof VspcApiError && (err.httpStatus === 400 || err.httpStatus === 404)) {
+      throw new VspcApiError(
+        `${err.message}. This tool needs VSPC REST API 3.7 (VSPC 9.3 or later); check the console version with vspc_about.`,
+        err.httpStatus,
+        err.vspcCode
+      );
+    }
+    throw err;
+  }
+}
+
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+function monthArg(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !MONTH.test(value)) throw new InputError(`${name} must be a month as yyyy-MM (example: 2026-11).`);
+  return value;
+}
+
+const GIB = 1024 ** 3;
+const gib = (bytes: unknown) => (typeof bytes === 'number' ? Math.round((bytes / GIB) * 10) / 10 : undefined);
 
 /** Rows in vspc_failed_jobs_summary (Failed rows sort first; byCompany always counts every row). */
 const MAX_SUMMARY_ROWS = 120;
@@ -413,7 +442,7 @@ export const READ_SPECS: ReadSpec[] = [
       const log = new LookupLog();
       const [orgs, templates] = await Promise.all([
         log.safely('company names', names.organizations()),
-        log.safely('alarm names', api.all<Record<string, unknown>>('/alarms/templates', {}, { maxItems: 5_000 })),
+        log.safely('alarm names', cachedAll<Record<string, unknown>>(api, '/alarms/templates', 5_000)),
       ]);
       const templateName = new Map((templates?.items ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), String(t.name ?? '')]));
       const inWindow = (a: Record<string, unknown>) =>
@@ -588,5 +617,166 @@ export const READ_SPECS: ReadSpec[] = [
         'edition', 'package', 'type', 'status', 'statusMessage', 'expirationDate', 'supportExpirationDate', 'licenseeCompany',
         'cloudConnect', 'lastUpdateDate', 'lastUpdateStatus', 'lastUpdateMessage',
       ]),
+  },
+  {
+    name: 'vspc_list_vdc_vaults',
+    kind: 'read',
+    description:
+      'Veeam Data Cloud (VDC) Vault storage vaults managed in VSPC: vault, VDC tenant and the company it is mapped to, platform (Azure/AWS), status, quota and consumed space (bytes and GiB, percent used), whether the quota is enforced, read-only state. Needs VSPC 9.3 (REST API 3.7).',
+    params: { company: COMPANY, name: NAME },
+    run: async (args, api) => {
+      const company = await companyOf(api, args);
+      const [vaults, tenants] = await Promise.all([
+        needs37(api.get<Record<string, unknown>[]>('/vdcVault/storageVaults', {}, { apiVersion: API_3_7 })),
+        needs37(
+          cachedValue(api, 'vdcVaultTenants', SLOW_CACHE_TTL_MS, () =>
+            api.get<Record<string, unknown>[]>('/vdcVault/tenants', {}, { apiVersion: API_3_7 })
+          )
+        ),
+      ]);
+      const tenantOf = new Map((tenants ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), t]));
+      const log = new LookupLog();
+      const orgs = await log.safely('company names', new Names(api).organizations());
+      const needle = typeof args.name === 'string' ? args.name.toLowerCase() : undefined;
+      const rows = (vaults ?? [])
+        .map((v) => {
+          const t = tenantOf.get(String(v.tenantUid ?? '').toLowerCase());
+          return { v, t, orgUid: t?.organizationUid ? String(t.organizationUid) : undefined };
+        })
+        .filter(({ orgUid }) => !company || orgUid?.toLowerCase() === company.uid.toLowerCase())
+        .filter(({ v }) => !needle || String(v.name ?? '').toLowerCase().includes(needle))
+        .map(({ v, t, orgUid }) => {
+          const quota = typeof v.storageQuota === 'number' ? v.storageQuota : undefined;
+          const used = typeof v.consumedSpace === 'number' ? v.consumedSpace : undefined;
+          return {
+            ...pick(v, ['instanceUid', 'name', 'status', 'platform', 'vaultType']),
+            tenant: t?.name ?? v.tenantUid,
+            ...(t?.vdcStatus ? { tenantStatus: t.vdcStatus } : {}),
+            company: orgUid ? nameOrUid(orgs, orgUid) : null,
+            storageQuota: quota,
+            consumedSpace: used,
+            quotaGiB: gib(quota),
+            consumedGiB: gib(used),
+            ...(quota && used !== undefined ? { percentUsed: Math.round((used / quota) * 1000) / 10 } : {}),
+            ...pick(v, ['quotaEnforced', 'isReadOnly', 'readOnlyReason', 'countryId', 'dataCenterId']),
+          };
+        })
+        .sort((a, b) => String((a as Record<string, unknown>).name ?? '').localeCompare(String((b as Record<string, unknown>).name ?? '')));
+      return {
+        ...log.report(),
+        count: rows.length,
+        ...(rows.length === 0
+          ? { note: (vaults ?? []).length === 0 ? 'No Veeam Data Cloud Vault storage vaults on this console.' : 'No storage vaults match.' }
+          : {}),
+        vaults: rows,
+      };
+    },
+  },
+  {
+    name: 'vspc_get_vdc_usage',
+    kind: 'read',
+    description:
+      'Monthly Veeam Data Cloud (VDC) usage reported through VCSP Pulse, per month and Pulse tenant (with the company it is mapped to): per product the unit type, used and total units, points used, weight, minimum commit and location, plus total points per month. `from`/`to` are months as yyyy-MM. Preview endpoint in VSPC 9.3 (REST API 3.7).',
+    params: {
+      from: { type: 'string', maxLength: 7, description: 'First month, inclusive, as yyyy-MM (example: 2026-09). Leave out for VSPC\'s default.' },
+      to: { type: 'string', maxLength: 7, description: 'Last month, inclusive, as yyyy-MM.' },
+      company: COMPANY,
+    },
+    run: async (args, api) => {
+      const from = monthArg(args.from, 'from');
+      const to = monthArg(args.to, 'to');
+      if (from && to && from > to) throw new InputError('from must not be after to.');
+      const company = await companyOf(api, args);
+      const usage = await needs37(
+        api.all<Record<string, unknown>>('/pulse/monthlyUsages', { extra: { from, to }, apiVersion: API_3_7 }, { maxItems: 600 })
+      );
+      const log = new LookupLog();
+      const [pulse, orgs] = await Promise.all([
+        log.safely('Pulse tenants', cachedAll<Record<string, unknown>>(api, '/pulse/tenants', 20_000)),
+        log.safely('company names', new Names(api).organizations()),
+      ]);
+      // Narrowing to a company needs every tenant's mapping: a missing one would silently drop its usage.
+      if (company && !pulse?.complete) {
+        throw new VspcApiError(
+          pulse
+            ? `Read only ${pulse.items.length} of ${pulse.total} Pulse tenants, so the usage cannot be narrowed to one company reliably. Try again without company.`
+            : 'Could not read the Pulse tenants, so the usage cannot be narrowed to one company. Try again without company.'
+        );
+      }
+      const tenantNote =
+        pulse && !pulse.complete
+          ? { tenantWarning: `Read only ${pulse.items.length} of ${pulse.total} Pulse tenants: some tenants show as a UID with no company.` }
+          : {};
+      const tenantOf = new Map((pulse?.items ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), t]));
+      const orgUidsOf = (t: Record<string, unknown> | undefined): string[] =>
+        t
+          ? [t.mappedMasterOrganizationUid, ...(Array.isArray(t.mergedOrganizationUids) ? t.mergedOrganizationUids : [])]
+              .filter((x): x is string => typeof x === 'string' && x !== '')
+              .map((x) => x.toLowerCase())
+          : [];
+      const months = usage.items
+        .map((m) => {
+          const tenants = (Array.isArray(m.tenants) ? (m.tenants as Record<string, unknown>[]) : [])
+            .map((t) => ({ t, pt: tenantOf.get(String(t.tenantUid ?? '').toLowerCase()) }))
+            .filter(({ pt }) => !company || orgUidsOf(pt).includes(company.uid.toLowerCase()))
+            .map(({ t, pt }) => {
+              const workloads = (Array.isArray(t.workloads) ? (t.workloads as Record<string, unknown>[]) : []).map((w) =>
+                pick(w, ['productName', 'productCode', 'unitType', 'usedUnits', 'totalUnits', 'usedPoints', 'weight', 'minCommitQty', 'minCommitEnforcement', 'location'])
+              );
+              const mapped = pt?.mappedMasterOrganizationUid;
+              return {
+                tenant: pt?.name ?? t.tenantUid,
+                company: typeof mapped === 'string' && mapped ? nameOrUid(orgs, mapped) : null,
+                usedPoints: workloads.reduce((s, w) => s + Number(w.usedPoints ?? 0), 0),
+                workloads,
+              };
+            });
+          return { month: m.month, usedPoints: tenants.reduce((s, t) => s + t.usedPoints, 0), tenants };
+        })
+        .filter((m) => !company || m.tenants.length > 0)
+        .sort((a, b) => String(a.month ?? '').localeCompare(String(b.month ?? '')));
+      return {
+        ...log.report(),
+        ...(usage.complete ? {} : { complete: false, warning: `Read ${usage.items.length} of ${usage.total} months only.` }),
+        ...tenantNote,
+        count: months.length,
+        ...(months.length === 0 ? { note: 'No VDC usage reported for this period.' } : {}),
+        months,
+      };
+    },
+  },
+  {
+    name: 'vspc_list_labels',
+    kind: 'read',
+    description:
+      'Labels defined in VSPC (tags on backup repositories and Veeam Agents): key, description, what they can be put on, and how many objects carry each. Needs VSPC 9.3 (REST API 3.7).',
+    params: {
+      scope: { type: 'string', enum: ['VbrRepositories', 'Agents'], description: 'Only labels that can be put on this kind of object.' },
+      name: { type: 'string', maxLength: 200, description: 'Only labels whose key contains this text (case-insensitive).' },
+      limit: LIMIT,
+      offset: OFFSET,
+    },
+    run: async (args, api) => {
+      const filter: FilterExpression[] =
+        typeof args.name === 'string' ? [{ property: 'key', operation: 'contains', collation: 'ignorecase', value: args.name }] : [];
+      const p = await needs37(
+        api.page('/labels', {
+          filter,
+          sort: [{ property: 'key', direction: 'ascending' }],
+          extra: { scope: args.scope as string | undefined },
+          limit: args.limit as number,
+          offset: args.offset as number,
+          apiVersion: API_3_7,
+        })
+      );
+      return {
+        ...paging(p),
+        ...(p.total === 0 && !args.name && !args.scope ? { note: 'No labels are defined on this console.' } : {}),
+        labels: p.items.map((l) => ({
+          ...pick(l, ['instanceUid', 'key', 'scope', 'objectCount']),
+          ...(oneLine(l.description, 200) ? { description: oneLine(l.description, 200) } : {}),
+        })),
+      };
+    },
   },
 ];

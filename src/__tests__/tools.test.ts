@@ -3,7 +3,7 @@ import { ALL_SPECS, ALL_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, dispatchToolCa
 import { SERVER_INSTRUCTIONS } from '../server.js';
 import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId } from '../client.js';
 import { baseJobName, groupFailures } from '../tools/jobs.js';
-import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
+import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
 import { fakeVspc, filterOf, json, page, textOf } from './test-helpers.js';
 
@@ -1044,5 +1044,152 @@ describe('writes', () => {
     const r = await call('vspc_acknowledge_alarm', { alarm_uid: AL1, comment: 'Looking at it' });
     expect(JSON.parse(textOf(r))).toMatchObject({ requested: 'acknowledge', accepted: true });
     expect(textOf(await call('vspc_acknowledge_alarm', { alarm_uid: AL1 }))).toContain('comment is required');
+  });
+});
+
+describe('REST API 3.7 reads (VDC Vault, VDC usage, labels)', () => {
+  const T1 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1';
+  const T2 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2';
+
+  it('lists VDC vaults with tenant, company and percent used, sending X-Client-Version 3.7', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/vdcVault/storageVaults': json({
+        data: [
+          { instanceUid: 'v2', name: 'Vault B', tenantUid: T2, storageQuota: 4 * 1024 ** 3, consumedSpace: 1024 ** 3, status: 'Active', platform: 'Aws', quotaEnforced: false, isReadOnly: false },
+          { instanceUid: 'v1', name: 'Vault A', tenantUid: T1, storageQuota: 10 * 1024 ** 3, consumedSpace: 5 * 1024 ** 3, status: 'Active', platform: 'Azure', quotaEnforced: true, isReadOnly: false },
+        ],
+      }),
+      '/vdcVault/tenants': json({
+        data: [
+          { instanceUid: T1, name: 'Tenant One', organizationUid: C1, vdcStatus: 'Healthy' },
+          { instanceUid: T2, name: 'Tenant Two', organizationUid: null, vdcStatus: 'Warning' },
+        ],
+      }),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_list_vdc_vaults')));
+    expect(out.vaults.map((v: { name: string }) => v.name)).toEqual(['Vault A', 'Vault B']);
+    expect(out.vaults[0]).toMatchObject({ tenant: 'Tenant One', company: 'Client One', quotaGiB: 10, consumedGiB: 5, percentUsed: 50, quotaEnforced: true });
+    expect(out.vaults[1]).toMatchObject({ tenant: 'Tenant Two', company: null, tenantStatus: 'Warning', percentUsed: 25 });
+    const vaultCall = vspc.calls.find((c) => c.path === '/vdcVault/storageVaults')!;
+    expect((vaultCall.init.headers as Record<string, string>)['X-Client-Version']).toBe('3.7');
+    const orgCall = vspc.calls.find((c) => c.path === '/organizations')!;
+    expect((orgCall.init.headers as Record<string, string>)['X-Client-Version']).toBe('3.6.1');
+  });
+
+  it('narrows vaults to one company', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/organizations/companies': page([{ instanceUid: C2, name: 'Client Two' }]),
+      '/vdcVault/storageVaults': json({ data: [{ instanceUid: 'v1', name: 'Vault A', tenantUid: T1, quotaEnforced: true, isReadOnly: false }] }),
+      '/vdcVault/tenants': json({ data: [{ instanceUid: T1, name: 'Tenant One', organizationUid: C1 }] }),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_list_vdc_vaults', { company: C2 })));
+    expect(out).toMatchObject({ count: 0, note: 'No storage vaults match.' });
+  });
+
+  it('says when an older console does not have the 3.7 endpoints', async () => {
+    const vspc = fakeVspc({
+      '/vdcVault/storageVaults': json({ data: null, errors: [{ message: 'Not found', type: 'logical', code: 404 }] }, 404),
+      '/vdcVault/tenants': json({ data: null, errors: [{ message: 'Not found', type: 'logical', code: 404 }] }, 404),
+    });
+    setFetchForTests(vspc.fn);
+    const r = await call('vspc_list_vdc_vaults');
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain('needs VSPC REST API 3.7');
+  });
+
+  it('reports monthly VDC usage per tenant with company and points, oldest month first', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/pulse/monthlyUsages': (url) => {
+        expect(url.searchParams.get('from')).toBe('2026-10');
+        expect(url.searchParams.get('to')).toBe('2026-11');
+        return page([
+          { month: '2026-11', tenants: [{ tenantUid: T1, workloads: [{ productName: 'VDC Vault', unitType: 'TB', usedUnits: 2, usedPoints: 30 }, { productName: 'VDC M365', usedPoints: 12 }] }] },
+          { month: '2026-10', tenants: [{ tenantUid: T2, workloads: [{ productName: 'VDC Vault', usedPoints: 5 }] }] },
+        ]);
+      },
+      '/pulse/tenants': page([
+        { instanceUid: T1, name: 'Pulse One', mappedMasterOrganizationUid: C1 },
+        { instanceUid: T2, name: 'Pulse Two', mappedMasterOrganizationUid: C2 },
+      ]),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_get_vdc_usage', { from: '2026-10', to: '2026-11' })));
+    expect(out.months.map((m: { month: string }) => m.month)).toEqual(['2026-10', '2026-11']);
+    expect(out.months[1]).toMatchObject({ usedPoints: 42, tenants: [{ tenant: 'Pulse One', company: 'Client One', usedPoints: 42 }] });
+  });
+
+  it('narrows VDC usage to one company and checks the months', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/pulse/monthlyUsages': page([
+        { month: '2026-11', tenants: [{ tenantUid: T1, workloads: [{ usedPoints: 30 }] }, { tenantUid: T2, workloads: [{ usedPoints: 5 }] }] },
+      ]),
+      '/pulse/tenants': page([
+        { instanceUid: T1, name: 'Pulse One', mappedMasterOrganizationUid: C1 },
+        { instanceUid: T2, name: 'Pulse Two', mappedMasterOrganizationUid: C1, mergedOrganizationUids: [C2] },
+      ]),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_get_vdc_usage', { company: C2 })));
+    expect(out.months[0].tenants.map((t: { tenant: string }) => t.tenant)).toEqual(['Pulse Two']);
+    expect(textOf(await call('vspc_get_vdc_usage', { from: '2026-13' }))).toContain('yyyy-MM');
+    expect(textOf(await call('vspc_get_vdc_usage', { from: '2026-11', to: '2026-10' }))).toContain('after');
+  });
+
+  it('lists labels by key with scope and object count', async () => {
+    const vspc = fakeVspc({
+      '/labels': (url) => {
+        expect(url.searchParams.get('scope')).toBe('Agents');
+        expect(filterOf(url)).toEqual([{ property: 'key', operation: 'contains', collation: 'ignorecase', value: 'srv' }]);
+        return page([{ instanceUid: 'l1', key: 'servers', description: 'All\nservers', scope: ['Agents'], objectCount: 4 }]);
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_list_labels', { scope: 'Agents', name: 'srv' })));
+    expect(out.labels).toEqual([{ instanceUid: 'l1', key: 'servers', scope: ['Agents'], objectCount: 4, description: 'All servers' }]);
+    expect((vspc.calls[0].init.headers as Record<string, string>)['X-Client-Version']).toBe('3.7');
+  });
+});
+
+describe('vspc_get_vdc_usage with an incomplete Pulse tenant list', () => {
+  it('refuses to narrow to a company rather than drop usage silently', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/pulse/monthlyUsages': page([{ month: '2026-11', tenants: [] }]),
+      '/pulse/tenants': (url) => {
+        const offset = Number(url.searchParams.get('offset'));
+        if (offset > 0) return json({ data: null, errors: [{ message: 'boom', type: 'logical', code: 500 }] }, 500);
+        return page([{ instanceUid: 'p1', name: 'Pulse One', mappedMasterOrganizationUid: C1 }], 30_000);
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const r = await call('vspc_get_vdc_usage', { company: C1 });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain('Pulse tenants');
+  });
+});
+
+describe('slow-changing lists', () => {
+  it('reuses alarm templates for an hour, and reads them again after', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/alarms/active': page([]),
+      '/alarms/templates': page([{ instanceUid: AL1, name: 'Job failed' }]),
+    });
+    setFetchForTests(vspc.fn);
+    const templateReads = () => vspc.calls.filter((c) => c.path === '/alarms/templates').length;
+    await call('vspc_list_alarms');
+    vi.setSystemTime(Date.now() + NAME_CACHE_TTL_MS + 1_000);
+    await call('vspc_list_alarms');
+    expect(templateReads()).toBe(1);
+    vi.setSystemTime(Date.now() + SLOW_CACHE_TTL_MS);
+    await call('vspc_list_alarms');
+    expect(templateReads()).toBe(2);
   });
 });

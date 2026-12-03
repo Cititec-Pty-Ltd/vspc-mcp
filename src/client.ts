@@ -163,6 +163,8 @@ export interface RequestOptions {
   timeoutMs?: number;
   /** X-Request-id for a write (see writeRequestId); a random one if not given. Reads send none. */
   requestId?: string;
+  /** X-Client-Version to send instead of VSPC_API_VERSION, for endpoints added in a later API version. */
+  apiVersion?: string;
 }
 
 /**
@@ -190,7 +192,7 @@ export async function request<T = unknown>(
       headers: {
         Authorization: `Bearer ${config.apiKey}`,
         Accept: 'application/json',
-        'X-Client-Version': VSPC_API_VERSION,
+        'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
         ...(requestId ? { 'X-Request-id': requestId } : {}),
       },
       signal: AbortSignal.timeout(timeoutMs),
@@ -250,13 +252,15 @@ export interface ListOptions {
   limit?: number;
   offset?: number;
   extra?: Query;
+  /** X-Client-Version for this call (see RequestOptions.apiVersion). */
+  apiVersion?: string;
 }
 
 /** The read-only API handed to tools. Every method is a GET, except `post`. */
 export interface Api {
   /** Identifies the console and key (URL + SHA-256 of the key, never the key), for caches. */
   readonly cacheKey: string;
-  get<T = unknown>(path: string, query?: Query): Promise<T>;
+  get<T = unknown>(path: string, query?: Query, options?: { apiVersion?: string }): Promise<T>;
   page<T = Record<string, unknown>>(path: string, options?: ListOptions): Promise<Page<T>>;
   /**
    * Every item of a collection, 500 a page, up to `maxItems` or until
@@ -293,14 +297,14 @@ export function makeApi(config: VspcConfig): Api {
       sort: options.sort,
       limit,
       offset,
-    });
+    }, { apiVersion: options.apiVersion });
     const items = Array.isArray(env.data) ? env.data : [];
     return { ...pagingOf(env, offset, items.length), items };
   };
   return {
     cacheKey: `${config.origin}|${createHash('sha256').update(config.apiKey).digest('hex').slice(0, 16)}`,
-    async get<T>(path: string, query: Query = {}): Promise<T> {
-      const env = await request<T>(config, 'GET', path, query);
+    async get<T>(path: string, query: Query = {}, options: { apiVersion?: string } = {}): Promise<T> {
+      const env = await request<T>(config, 'GET', path, query, { apiVersion: options.apiVersion });
       return env.data;
     },
     page,

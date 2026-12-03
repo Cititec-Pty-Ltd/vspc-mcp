@@ -5,26 +5,51 @@ import { InputError, isUuid, oneLine } from './shared.js';
 /** How long the organisation and backup server name lists are reused. */
 export const NAME_CACHE_TTL_MS = 5 * 60_000;
 
+/**
+ * How long lists that rarely change are reused: alarm templates, Pulse tenants,
+ * VDC Vault tenants. A new or renamed one can take up to this long to show.
+ */
+export const SLOW_CACHE_TTL_MS = 60 * 60_000;
+
 type NameMap = Map<string, string>;
 // Process-wide: one entry per console and key (Api.cacheKey) and list. A request in flight is
 // shared; a failed one is dropped at once, so the next call tries again.
-const nameCache = new Map<string, { expires: number; value: Promise<NameMap> }>();
+const nameCache = new Map<string, { expires: number; value: Promise<unknown> }>();
 
 export function clearNameCacheForTests(): void {
   nameCache.clear();
 }
 
-function cachedNames(api: Api, list: string, load: () => Promise<NameMap>): Promise<NameMap> {
+/**
+ * One list per console and key, reused for `ttlMs`. A failed load is never
+ * kept, nor one `keep` rejects (a list read only in part).
+ */
+export function cachedValue<T>(api: Api, list: string, ttlMs: number, load: () => Promise<T>, keep?: (value: T) => boolean): Promise<T> {
   const key = `${api.cacheKey}|${list}`;
   const now = Date.now();
   const hit = nameCache.get(key);
-  if (hit && hit.expires > now) return hit.value;
+  if (hit && hit.expires > now) return hit.value as Promise<T>;
   const value = load();
-  nameCache.set(key, { expires: now + NAME_CACHE_TTL_MS, value });
-  value.catch(() => {
+  nameCache.set(key, { expires: now + ttlMs, value });
+  const drop = () => {
     if (nameCache.get(key)?.value === value) nameCache.delete(key);
-  });
+  };
+  value.then((v) => (keep && !keep(v) ? drop() : undefined), drop);
   return value;
+}
+
+/** Every item of a rarely-changing collection, cached for SLOW_CACHE_TTL_MS when read in full. */
+export function cachedAll<T = Record<string, unknown>>(
+  api: Api,
+  path: string,
+  maxItems: number,
+  apiVersion?: string
+): Promise<{ items: T[]; total: number; complete: boolean }> {
+  return cachedValue(api, `all:${path}`, SLOW_CACHE_TTL_MS, () => api.all<T>(path, { apiVersion }, { maxItems }), (r) => r.complete);
+}
+
+function cachedNames(api: Api, list: string, load: () => Promise<NameMap>): Promise<NameMap> {
+  return cachedValue(api, list, NAME_CACHE_TTL_MS, load);
 }
 
 function uidNameMap(items: { instanceUid?: string; name?: string }[]): NameMap {
