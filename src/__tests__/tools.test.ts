@@ -3,7 +3,7 @@ import { ALL_SPECS, ALL_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, dispatchToolCa
 import { SERVER_INSTRUCTIONS } from '../server.js';
 import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId } from '../client.js';
 import { baseJobName, groupFailures } from '../tools/jobs.js';
-import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
+import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
 import { fakeVspc, filterOf, json, page, textOf } from './test-helpers.js';
 
@@ -1153,5 +1153,43 @@ describe('REST API 3.7 reads (VDC Vault, VDC usage, labels)', () => {
     const out = JSON.parse(textOf(await call('vspc_list_labels', { scope: 'Agents', name: 'srv' })));
     expect(out.labels).toEqual([{ instanceUid: 'l1', key: 'servers', scope: ['Agents'], objectCount: 4, description: 'All servers' }]);
     expect((vspc.calls[0].init.headers as Record<string, string>)['X-Client-Version']).toBe('3.7');
+  });
+});
+
+describe('vspc_get_vdc_usage with an incomplete Pulse tenant list', () => {
+  it('refuses to narrow to a company rather than drop usage silently', async () => {
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/pulse/monthlyUsages': page([{ month: '2026-11', tenants: [] }]),
+      '/pulse/tenants': (url) => {
+        const offset = Number(url.searchParams.get('offset'));
+        if (offset > 0) return json({ data: null, errors: [{ message: 'boom', type: 'logical', code: 500 }] }, 500);
+        return page([{ instanceUid: 'p1', name: 'Pulse One', mappedMasterOrganizationUid: C1 }], 30_000);
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const r = await call('vspc_get_vdc_usage', { company: C1 });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain('Pulse tenants');
+  });
+});
+
+describe('slow-changing lists', () => {
+  it('reuses alarm templates for an hour, and reads them again after', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const vspc = fakeVspc({
+      '/organizations': ORGS,
+      '/alarms/active': page([]),
+      '/alarms/templates': page([{ instanceUid: AL1, name: 'Job failed' }]),
+    });
+    setFetchForTests(vspc.fn);
+    const templateReads = () => vspc.calls.filter((c) => c.path === '/alarms/templates').length;
+    await call('vspc_list_alarms');
+    vi.setSystemTime(Date.now() + NAME_CACHE_TTL_MS + 1_000);
+    await call('vspc_list_alarms');
+    expect(templateReads()).toBe(1);
+    vi.setSystemTime(Date.now() + SLOW_CACHE_TTL_MS);
+    await call('vspc_list_alarms');
+    expect(templateReads()).toBe(2);
   });
 });

@@ -3,7 +3,7 @@ import type { FilterExpression } from '../types.js';
 import { VspcApiError } from '../types.js';
 import { JOB_SOURCES, RESULT_STATUSES, companyFilter, findFailedJobs, groupFailures, jobBelongsTo, jobCompanyFilter, jobCompanyUid, statusFilter } from './jobs.js';
 import type { FailedJobsResult, JobSource } from './jobs.js';
-import { LookupLog, Names, agentNames, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
+import { LookupLog, Names, SLOW_CACHE_TTL_MS, agentNames, cachedAll, cachedValue, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
 import type { ErrorInfo } from './lookups.js';
 import type { ParamSpec, ReadSpec } from './spec.js';
 import { InputError, hoursAgo, oneLine, pick, timeOf } from './shared.js';
@@ -442,7 +442,7 @@ export const READ_SPECS: ReadSpec[] = [
       const log = new LookupLog();
       const [orgs, templates] = await Promise.all([
         log.safely('company names', names.organizations()),
-        log.safely('alarm names', api.all<Record<string, unknown>>('/alarms/templates', {}, { maxItems: 5_000 })),
+        log.safely('alarm names', cachedAll<Record<string, unknown>>(api, '/alarms/templates', 5_000)),
       ]);
       const templateName = new Map((templates?.items ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), String(t.name ?? '')]));
       const inWindow = (a: Record<string, unknown>) =>
@@ -628,7 +628,11 @@ export const READ_SPECS: ReadSpec[] = [
       const company = await companyOf(api, args);
       const [vaults, tenants] = await Promise.all([
         needs37(api.get<Record<string, unknown>[]>('/vdcVault/storageVaults', {}, { apiVersion: API_3_7 })),
-        needs37(api.get<Record<string, unknown>[]>('/vdcVault/tenants', {}, { apiVersion: API_3_7 })),
+        needs37(
+          cachedValue(api, 'vdcVaultTenants', SLOW_CACHE_TTL_MS, () =>
+            api.get<Record<string, unknown>[]>('/vdcVault/tenants', {}, { apiVersion: API_3_7 })
+          )
+        ),
       ]);
       const tenantOf = new Map((tenants ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), t]));
       const log = new LookupLog();
@@ -688,12 +692,21 @@ export const READ_SPECS: ReadSpec[] = [
       );
       const log = new LookupLog();
       const [pulse, orgs] = await Promise.all([
-        log.safely('Pulse tenants', api.all<Record<string, unknown>>('/pulse/tenants', {}, { maxItems: 5_000 })),
+        log.safely('Pulse tenants', cachedAll<Record<string, unknown>>(api, '/pulse/tenants', 20_000)),
         log.safely('company names', new Names(api).organizations()),
       ]);
-      if (company && !pulse) {
-        throw new VspcApiError('Could not read the Pulse tenants, so the usage cannot be narrowed to one company. Try again without company.');
+      // Narrowing to a company needs every tenant's mapping: a missing one would silently drop its usage.
+      if (company && !pulse?.complete) {
+        throw new VspcApiError(
+          pulse
+            ? `Read only ${pulse.items.length} of ${pulse.total} Pulse tenants, so the usage cannot be narrowed to one company reliably. Try again without company.`
+            : 'Could not read the Pulse tenants, so the usage cannot be narrowed to one company. Try again without company.'
+        );
       }
+      const tenantNote =
+        pulse && !pulse.complete
+          ? { tenantWarning: `Read only ${pulse.items.length} of ${pulse.total} Pulse tenants: some tenants show as a UID with no company.` }
+          : {};
       const tenantOf = new Map((pulse?.items ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), t]));
       const orgUidsOf = (t: Record<string, unknown> | undefined): string[] =>
         t
@@ -725,6 +738,7 @@ export const READ_SPECS: ReadSpec[] = [
       return {
         ...log.report(),
         ...(usage.complete ? {} : { complete: false, warning: `Read ${usage.items.length} of ${usage.total} months only.` }),
+        ...tenantNote,
         count: months.length,
         ...(months.length === 0 ? { note: 'No VDC usage reported for this period.' } : {}),
         months,
