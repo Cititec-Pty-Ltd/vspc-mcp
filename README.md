@@ -10,7 +10,7 @@ It uses the same framework as Cititec's other MCP servers: TypeScript, `@modelco
 
 - **VSPC 9.1 = REST API 3.6.1**, at `https://<console>:1280/api/v3`. Paths, filters and fields were taken from Veeam's OpenAPI document for 3.6.1 (the one the console serves on its Swagger page).
 - **Authentication:** a **Simple REST API key**, sent as `Authorization: Bearer <key>` on every request. No token exchange, and the key does not expire; it works until its user is disabled or deleted. Create it in VSPC under **Configuration > Access Management > REST API Keys** (scope `rest`). Tick read-only unless the write tools are wanted: a read-only key allows GET only.
-- **API contract:** every request sends `X-Client-Version: 3.6.1`, so a newer console answers in the 9.1 contract the tools were written for.
+- **API contract:** every request sends `X-Client-Version: 3.6.1`, so a newer console answers in the 9.1 contract the tools were written for. The exceptions are the three tools for endpoints added in **REST API 3.7 (VSPC 9.3)**: `vspc_list_vdc_vaults`, `vspc_get_vdc_usage` and `vspc_list_labels` send `X-Client-Version: 3.7`. On an older console they fail with a note that they need 9.3.
 - **Collections** are paged with `limit` (max 500) and `offset`. `meta.pagingInfo` gives `total`, `count` and `offset`. Every list tool returns `total`, `count`, `offset` and `nextOffset` when there is more.
 - **Filters** are JSON in the query string (`filter=[{"property":"status","operation":"equals","value":"Failed"}]`). Tools build them from typed parameters. No tool takes a free-form path, filter or property name.
 - **No session history.** VSPC v3 has no job-session endpoint. Each job carries its **latest** session: result, start, end and failure message. "Failed in the last N hours" therefore means "the latest session failed and ended in the last N hours". A job that failed and then succeeded on retry is not a failure any more. `vspc_failed_jobs_summary` adds VSPC's own session counts for the window (the job-session heatmap), which do include every session.
@@ -42,6 +42,9 @@ Read tools only send GET requests. Results are trimmed to the useful fields. Com
 | `vspc_list_backup_policies` | `GET /configuration/backupPolicies` |
 | `vspc_get_license_usage` | `GET /licensing/usage/organizations`: used, new and rental units and counts per workload (with the per-platform split), and totals per workload and unit type |
 | `vspc_get_console_license` | `GET /licensing/console` |
+| `vspc_list_vdc_vaults` | `GET /vdcVault/storageVaults` with `GET /vdcVault/tenants`: Veeam Data Cloud Vault storage vaults, the company each tenant is mapped to, quota, consumed space and percent used (VSPC 9.3) |
+| `vspc_get_vdc_usage` | `GET /pulse/monthlyUsages` (a preview endpoint) with `GET /pulse/tenants`: VDC usage per month and Pulse tenant, points per product and in total; `from`/`to` as `yyyy-MM` (VSPC 9.3) |
+| `vspc_list_labels` | `GET /labels`: label key, description, scope (repositories, agents) and how many objects carry it (VSPC 9.3) |
 
 Job sources in the failure tools:
 
