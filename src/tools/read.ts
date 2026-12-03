@@ -626,14 +626,29 @@ export const READ_SPECS: ReadSpec[] = [
     params: { company: COMPANY, name: NAME },
     run: async (args, api) => {
       const company = await companyOf(api, args);
-      const [vaults, tenants] = await Promise.all([
-        needs37(api.get<Record<string, unknown>[]>('/vdcVault/storageVaults', {}, { apiVersion: API_3_7 })),
-        needs37(
-          cachedValue(api, 'vdcVaultTenants', SLOW_CACHE_TTL_MS, () =>
-            api.get<Record<string, unknown>[]>('/vdcVault/tenants', {}, { apiVersion: API_3_7 })
-          )
-        ),
-      ]);
+      let vaults: Record<string, unknown>[] | null;
+      let tenants: Record<string, unknown>[] | null;
+      try {
+        [vaults, tenants] = await Promise.all([
+          needs37(api.get<Record<string, unknown>[]>('/vdcVault/storageVaults', {}, { apiVersion: API_3_7 })),
+          needs37(
+            cachedValue(api, 'vdcVaultTenants', SLOW_CACHE_TTL_MS, () =>
+              api.get<Record<string, unknown>[]>('/vdcVault/tenants', {}, { apiVersion: API_3_7 })
+            )
+          ),
+        ]);
+      } catch (err) {
+        // A console that does not use VDC Vault answers HTTP 520 "The Veeam Vault plugin is not configured".
+        if (err instanceof VspcApiError && /not configured/i.test(err.message)) {
+          return {
+            count: 0,
+            configured: false,
+            note: 'Veeam Data Cloud Vault is not set up on this console (VSPC: "The Veeam Vault plugin is not configured"), so it has no storage vaults.',
+            vaults: [],
+          };
+        }
+        throw err;
+      }
       const tenantOf = new Map((tenants ?? []).map((t) => [String(t.instanceUid ?? '').toLowerCase(), t]));
       const log = new LookupLog();
       const orgs = await log.safely('company names', new Names(api).organizations());

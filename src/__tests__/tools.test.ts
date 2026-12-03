@@ -1193,3 +1193,14 @@ describe('slow-changing lists', () => {
     expect(templateReads()).toBe(2);
   });
 });
+
+describe('vspc_list_vdc_vaults on a console without VDC Vault', () => {
+  it('reports "not set up" as a note, not an error', async () => {
+    const notConfigured = () => json({ data: null, errors: [{ message: 'The Veeam Vault plugin is not configured.', type: 'logical', code: 520 }] }, 520);
+    const vspc = fakeVspc({ '/vdcVault/storageVaults': notConfigured, '/vdcVault/tenants': notConfigured });
+    setFetchForTests(vspc.fn);
+    const r = await call('vspc_list_vdc_vaults');
+    expect(r.isError).toBeFalsy();
+    expect(JSON.parse(textOf(r))).toMatchObject({ count: 0, configured: false, vaults: [] });
+  });
+});
