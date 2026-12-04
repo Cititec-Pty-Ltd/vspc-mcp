@@ -157,8 +157,9 @@ export const READ_SPECS: ReadSpec[] = [
           const reseller = typeof c.resellerUid === 'string' ? orgs?.get(c.resellerUid.toLowerCase())?.name || c.resellerUid : undefined;
           return {
             ...pick(c, ['instanceUid', 'name', 'status']),
-            // Left out (not null) when the organisation list could not be read: lookupErrors says why.
-            ...(orgs ? { companyId: orgs.get(uid)?.companyId ?? null } : {}),
+            // Left out (not null) when the organisation list could not be read (lookupErrors says why)
+            // or does not have this company, so a missing value is never shown as "not set".
+            ...(orgs?.has(uid) ? { companyId: orgs.get(uid)!.companyId } : {}),
             ...(reseller ? { reseller } : {}),
           };
         }),

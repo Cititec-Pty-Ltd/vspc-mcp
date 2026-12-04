@@ -1416,6 +1416,7 @@ describe('companyId (Autotask company ID on the VSPC organisation)', () => {
       '/organizations/companies': page([
         { instanceUid: C1, name: 'Acme Widgets', status: 'Active', resellerUid: C3 },
         { instanceUid: C2, name: 'Bluebird Bakery', status: 'Active' },
+        { instanceUid: A1, name: 'Not In The Organisation List', status: 'Active' },
       ]),
       '/organizations': page([
         { instanceUid: C1, name: 'Acme Widgets', companyId: '101' },
@@ -1428,6 +1429,8 @@ describe('companyId (Autotask company ID on the VSPC organisation)', () => {
     expect(out.companies).toEqual([
       { instanceUid: C1, name: 'Acme Widgets', status: 'Active', companyId: '101', reseller: 'Reseller Co' },
       { instanceUid: C2, name: 'Bluebird Bakery', status: 'Active', companyId: null },
+      // Not in the organisation list: unknown is not "not set", so it is left out.
+      { instanceUid: A1, name: 'Not In The Organisation List', status: 'Active' },
     ]);
     await call('vspc_list_companies');
     expect(vspc.calls.filter((c) => c.path === '/organizations')).toHaveLength(1);
