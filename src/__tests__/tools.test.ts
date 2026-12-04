@@ -6,6 +6,7 @@ import { baseJobName, groupFailures } from '../tools/jobs.js';
 import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
 import { fakeVspc, filterOf, json, page, textOf } from './test-helpers.js';
+import type { Route } from './test-helpers.js';
 
 const KEY = 'SECRET-VSPC-KEY-0123456789abcdef';
 const config = { origin: 'https://vspc.test:1280', apiKey: KEY, acceptSelfSigned: false };
@@ -54,7 +55,7 @@ describe('tool table', () => {
       expect(t.description!.length).toBeGreaterThan(30);
     }
     expect(READ_TOOL_NAMES).toContain('vspc_failed_jobs_summary');
-    expect(WRITE_TOOL_NAMES).toEqual(['vspc_start_job', 'vspc_retry_job', 'vspc_acknowledge_alarm', 'vspc_resolve_alarm']);
+    expect(WRITE_TOOL_NAMES).toEqual(['vspc_start_job', 'vspc_retry_job', 'vspc_acknowledge_alarm', 'vspc_resolve_alarm', 'vspc_set_company_ids']);
     for (const t of ALL_TOOLS) expect(t.annotations!.readOnlyHint).toBe(READ_TOOL_NAMES.includes(t.name));
     expect(ALL_SPECS.length).toBe(READ_TOOL_NAMES.length + WRITE_TOOL_NAMES.length);
   });
@@ -238,7 +239,7 @@ describe('paging and lists', () => {
     setFetchForTests(vspc.fn);
     const out = JSON.parse(textOf(await call('vspc_list_companies', { name: 'client', limit: 2 })));
     expect(out).toMatchObject({ total: 3, count: 1, offset: 0, nextOffset: 1 });
-    expect(out.companies[0]).toEqual({ instanceUid: C1, name: 'Client One', status: 'Active' });
+    expect(out.companies[0]).toEqual({ instanceUid: C1, name: 'Client One', status: 'Active', companyId: null });
   });
 
   it('hides owner credentials of a company', async () => {
@@ -1202,5 +1203,288 @@ describe('vspc_list_vdc_vaults on a console without VDC Vault', () => {
     const r = await call('vspc_list_vdc_vaults');
     expect(r.isError).toBeFalsy();
     expect(JSON.parse(textOf(r))).toMatchObject({ count: 0, configured: false, vaults: [] });
+  });
+});
+
+describe('companyId (Autotask company ID on the VSPC organisation)', () => {
+  const C3 = '33333333-3333-4333-8333-333333333333';
+  type Org = { instanceUid: string; name: string; companyId: string | null };
+
+  /** A fake console holding organisations; PATCH /organizations/{uid} applies the JSON Patch. */
+  function consoleWith(orgs: Org[], patchStatus: Record<string, number> = {}) {
+    const byUid = new Map(orgs.map((o) => [o.instanceUid, { ...o }]));
+    const patches: { uid: string; body: unknown; requestId: string; contentType: string }[] = [];
+    const routes: Record<string, Route | Response> = {
+      '/organizations': () => page([...byUid.values()]),
+    };
+    for (const uid of byUid.keys()) {
+      routes[`GET /organizations/${uid}`] = () => json({ data: byUid.get(uid) });
+      routes[`PATCH /organizations/${uid}`] = (_u, init) => {
+        const headers = init.headers as Record<string, string>;
+        const body = JSON.parse(String(init.body)) as { op: string; path: string; value: string }[];
+        patches.push({ uid, body, requestId: headers['X-Request-id'], contentType: headers['Content-Type'] });
+        if (patchStatus[uid]) return json({ data: null, errors: [{ message: 'Organization is locked', type: 'logical', code: 1 }] }, patchStatus[uid]);
+        const org = byUid.get(uid)!;
+        for (const op of body) if (op.path === '/companyId') org.companyId = op.value;
+        return json({ data: org });
+      };
+    }
+    return { vspc: fakeVspc(routes), patches };
+  }
+
+  const set = (items: unknown, extra: Record<string, unknown> = {}) => call('vspc_set_company_ids', { items, ...extra });
+  const outOf = async (p: ReturnType<typeof set>) => JSON.parse(textOf(await p));
+
+  it('is a proposal-gated write: not read-only, not destructive, idempotent, at most 30 items', () => {
+    const t = ALL_TOOLS.find((x) => x.name === 'vspc_set_company_ids')!;
+    expect(WRITE_TOOL_NAMES).toContain('vspc_set_company_ids');
+    expect(t.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    expect(t.description).toMatch(/Proposal-gated write/);
+    expect(t.description).toContain('30');
+    const items = (t.inputSchema.properties as Record<string, Record<string, unknown>>).items;
+    expect(items).toMatchObject({ type: 'array', minItems: 1, maxItems: 30, items: { type: 'object', additionalProperties: false } });
+    expect((items.items as { required: string[] }).required).toEqual(['companyUid', 'autotaskId', 'expectedName']);
+    // The other writes stay non-idempotent (starting a job twice is two runs).
+    expect(ALL_TOOLS.find((x) => x.name === 'vspc_start_job')!.annotations!.idempotentHint).toBe(false);
+  });
+
+  it('sets unset companyIds with one JSON Patch replace each, in order, each with its own request id', async () => {
+    const { vspc, patches } = consoleWith([
+      { instanceUid: C1, name: 'Acme Widgets', companyId: null },
+      { instanceUid: C2, name: 'Bluebird Bakery', companyId: '' },
+    ]);
+    setFetchForTests(vspc.fn);
+    const out = await outOf(
+      set([
+        { companyUid: C1.toUpperCase(), autotaskId: '101', expectedName: ' acme widgets ' },
+        { companyUid: C2, autotaskId: 202, expectedName: 'Bluebird Bakery' },
+      ])
+    );
+    expect(out.counts).toEqual({ total: 2, updated: 2, skipped: 0, failed: 0 });
+    expect(out.results).toEqual([
+      { companyUid: C1, name: 'Acme Widgets', previous: null, new: '101', outcome: 'updated' },
+      { companyUid: C2, name: 'Bluebird Bakery', previous: null, new: '202', outcome: 'updated' },
+    ]);
+    expect(patches.map((p) => p.uid)).toEqual([C1, C2]);
+    expect(patches[0].body).toEqual([{ op: 'replace', path: '/companyId', value: '101' }]);
+    expect(patches[0].contentType).toBe('application/json');
+    expect(patches[0].requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(patches[1].requestId).not.toBe(patches[0].requestId);
+    expect(vspc.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      `GET /organizations/${C1}`,
+      `PATCH /organizations/${C1}`,
+      `GET /organizations/${C2}`,
+      `PATCH /organizations/${C2}`,
+    ]);
+  });
+
+  it('sends the same request ids when the same batch is sent again (VSPC runs it once within 5 min)', async () => {
+    const ids: string[] = [];
+    const vspc = fakeVspc({
+      [`GET /organizations/${C1}`]: () => json({ data: { instanceUid: C1, name: 'Acme Widgets', companyId: null } }),
+      [`PATCH /organizations/${C1}`]: (_u, init) => {
+        ids.push((init.headers as Record<string, string>)['X-Request-id']);
+        return json({ data: null });
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const items = [{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' }];
+    await set(items);
+    await set(items);
+    await set([{ ...items[0], autotaskId: '102' }]);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  it('skips a company whose name is not the expected one, without writing', async () => {
+    const { vspc, patches } = consoleWith([{ instanceUid: C1, name: 'Acme Widgets', companyId: null }]);
+    setFetchForTests(vspc.fn);
+    const out = await outOf(set([{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Gadgets' }]));
+    expect(out.results[0]).toEqual({
+      companyUid: C1,
+      name: 'Acme Widgets',
+      previous: null,
+      new: null,
+      outcome: 'skipped',
+      reason: 'name mismatch: VSPC has "Acme Widgets", expected "Acme Gadgets"',
+    });
+    expect(patches).toHaveLength(0);
+  });
+
+  it('skips a company that already has this companyId', async () => {
+    const { vspc, patches } = consoleWith([{ instanceUid: C1, name: 'Acme Widgets', companyId: '101' }]);
+    setFetchForTests(vspc.fn);
+    const out = await outOf(set([{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' }]));
+    expect(out.results[0]).toMatchObject({ previous: '101', new: '101', outcome: 'skipped', reason: 'already set' });
+    expect(out.counts).toMatchObject({ skipped: 1, updated: 0 });
+    expect(patches).toHaveLength(0);
+  });
+
+  it('skips a different companyId unless overwrite is true', async () => {
+    const { vspc, patches } = consoleWith([{ instanceUid: C1, name: 'Acme Widgets', companyId: '999' }]);
+    setFetchForTests(vspc.fn);
+    const items = [{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' }];
+    const kept = await outOf(set(items));
+    expect(kept.overwrite).toBe(false);
+    expect(kept.results[0]).toMatchObject({ previous: '999', new: '999', outcome: 'skipped' });
+    expect(kept.results[0].reason).toContain('has a different companyId (current "999")');
+    expect(patches).toHaveLength(0);
+
+    const replaced = await outOf(set(items, { overwrite: true }));
+    expect(replaced.results[0]).toEqual({
+      companyUid: C1,
+      name: 'Acme Widgets',
+      previous: '999',
+      new: '101',
+      outcome: 'updated',
+      reason: 'replaced "999"',
+    });
+    expect(patches).toHaveLength(1);
+    expect(patches[0].body).toEqual([{ op: 'replace', path: '/companyId', value: '101' }]);
+  });
+
+  it('carries on after a failed PATCH or an unreadable organisation, sending each PATCH once', async () => {
+    const { vspc, patches } = consoleWith(
+      [
+        { instanceUid: C1, name: 'Acme Widgets', companyId: null },
+        { instanceUid: C2, name: 'Bluebird Bakery', companyId: null },
+      ],
+      { [C1]: 500 }
+    );
+    setFetchForTests(vspc.fn);
+    const out = await outOf(
+      set([
+        { companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' },
+        { companyUid: C3, autotaskId: '303', expectedName: 'Cobalt Couriers' }, // not routed: the GET fails
+        { companyUid: C2, autotaskId: '202', expectedName: 'Bluebird Bakery' },
+      ])
+    );
+    expect(out.counts).toEqual({ total: 3, updated: 1, skipped: 0, failed: 2 });
+    expect(out.results[0]).toMatchObject({ companyUid: C1, previous: null, new: null, outcome: 'failed' });
+    expect(out.results[0].reason).toContain('HTTP 500 - Organization is locked');
+    expect(out.results[1]).toMatchObject({ companyUid: C3, name: 'Cobalt Couriers', outcome: 'failed' });
+    expect(out.results[1].reason).toContain('could not read the organisation');
+    expect(out.results[2]).toMatchObject({ companyUid: C2, new: '202', outcome: 'updated' });
+    expect(patches.map((p) => p.uid)).toEqual([C1, C2]);
+  });
+
+  it('never retries a rate-limited PATCH', async () => {
+    let patchesSent = 0;
+    const vspc = fakeVspc({
+      [`GET /organizations/${C1}`]: () => json({ data: { instanceUid: C1, name: 'Acme Widgets', companyId: null } }),
+      [`PATCH /organizations/${C1}`]: () => {
+        patchesSent++;
+        return json({ errors: [{ code: 429, retryAfter: 1 }] }, 429, { 'Retry-After': '1' });
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const out = await outOf(set([{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' }]));
+    expect(out.results[0]).toMatchObject({ outcome: 'failed' });
+    expect(out.results[0].reason).toContain('rate-limited');
+    expect(patchesSent).toBe(1);
+  });
+
+  it('rejects bad input before calling VSPC', async () => {
+    const vspc = fakeVspc({});
+    setFetchForTests(vspc.fn);
+    const one = (i: number) => ({
+      companyUid: `${String(i).padStart(8, '0')}-1111-4111-8111-111111111111`,
+      autotaskId: String(i + 1),
+      expectedName: `Company ${i}`,
+    });
+    const thirtyOne = Array.from({ length: 31 }, (_, i) => one(i));
+    expect(textOf(await set(thirtyOne))).toContain('items can have at most 30 entries');
+    expect(textOf(await set([]))).toContain('items must have at least 1');
+    expect(textOf(await set([one(1), { ...one(1), companyUid: one(1).companyUid.toUpperCase(), autotaskId: '77' }]))).toContain(
+      'items[1].companyUid repeats'
+    );
+    for (const bad of ['12a', '-5', '0', '007', '1.5', 'abc', 1.5, -3]) {
+      const r = await set([{ ...one(1), autotaskId: bad }]);
+      expect(r.isError).toBe(true);
+      expect(textOf(r)).toContain('items[0].autotaskId must be a positive whole number');
+    }
+    expect(textOf(await set([{ ...one(1), autotaskId: '1'.repeat(129) }]))).toContain('longer than 128');
+    expect(textOf(await set([{ ...one(1), companyUid: 'not-a-uid' }]))).toContain('items[0].companyUid must be a VSPC UID');
+    expect(textOf(await set([{ companyUid: one(1).companyUid, autotaskId: '5' }]))).toContain('items[0].expectedName is required');
+    expect(textOf(await set([{ ...one(1), extra: 1 }]))).toContain('Unknown parameter: items[0].extra');
+    expect(textOf(await set('x'))).toContain('items must be a list');
+    expect(vspc.calls).toHaveLength(0);
+  });
+
+  it('shows companyId in vspc_list_companies (null when unset), from the cached organisation list', async () => {
+    const vspc = fakeVspc({
+      '/organizations/companies': page([
+        { instanceUid: C1, name: 'Acme Widgets', status: 'Active', resellerUid: C3 },
+        { instanceUid: C2, name: 'Bluebird Bakery', status: 'Active' },
+        { instanceUid: A1, name: 'Not In The Organisation List', status: 'Active' },
+      ]),
+      '/organizations': page([
+        { instanceUid: C1, name: 'Acme Widgets', companyId: '101' },
+        { instanceUid: C2, name: 'Bluebird Bakery', companyId: null },
+        { instanceUid: C3, name: 'Reseller Co', companyId: null },
+      ]),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_list_companies')));
+    expect(out.companies).toEqual([
+      { instanceUid: C1, name: 'Acme Widgets', status: 'Active', companyId: '101', reseller: 'Reseller Co' },
+      { instanceUid: C2, name: 'Bluebird Bakery', status: 'Active', companyId: null },
+      // Not in the organisation list: unknown is not "not set", so it is left out.
+      { instanceUid: A1, name: 'Not In The Organisation List', status: 'Active' },
+    ]);
+    expect(out.lookupErrors).toEqual([
+      expect.objectContaining({ lookup: 'organisation list (reseller names, companyId)', error: expect.stringContaining('1 of these companies') }),
+    ]);
+    await call('vspc_list_companies');
+    expect(vspc.calls.filter((c) => c.path === '/organizations')).toHaveLength(1);
+  });
+
+  it('leaves companyId out of the list, and says why, when the organisation list cannot be read', async () => {
+    const vspc = fakeVspc({
+      '/organizations/companies': page([{ instanceUid: C1, name: 'Acme Widgets', status: 'Active', resellerUid: C3 }]),
+      '/organizations': json({ data: null, errors: [{ message: 'denied' }] }, 403),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_list_companies')));
+    expect(out.companies[0]).toEqual({ instanceUid: C1, name: 'Acme Widgets', status: 'Active', reseller: C3 });
+    expect(out.lookupErrors[0]).toMatchObject({ lookup: 'organisation list (reseller names, companyId)', httpStatus: 403 });
+  });
+
+  it('the list shows a new companyId at once after vspc_set_company_ids (the cached list is dropped)', async () => {
+    const { vspc } = consoleWith([{ instanceUid: C1, name: 'Acme Widgets', companyId: null }]);
+    const companies = page([{ instanceUid: C1, name: 'Acme Widgets', status: 'Active' }]);
+    setFetchForTests(async (u, init) => (new URL(u).pathname.endsWith('/organizations/companies') ? companies.clone() : vspc.fn(u, init)));
+    expect(JSON.parse(textOf(await call('vspc_list_companies'))).companies[0].companyId).toBeNull();
+    await set([{ companyUid: C1, autotaskId: '101', expectedName: 'Acme Widgets' }]);
+    expect(JSON.parse(textOf(await call('vspc_list_companies'))).companies[0].companyId).toBe('101');
+  });
+
+  it('shows companyId in vspc_get_company, read fresh from the organisation', async () => {
+    const vspc = fakeVspc({
+      [`/organizations/companies/${C1}`]: json({ data: { instanceUid: C1, name: 'Acme Widgets', status: 'Active' } }),
+      [`/organizations/${C1}`]: json({ data: { instanceUid: C1, name: 'Acme Widgets', companyId: '101' } }),
+      [`/organizations/companies/${C2}`]: json({ data: { instanceUid: C2, name: 'Bluebird Bakery', status: 'Active' } }),
+      [`/organizations/${C2}`]: json({ data: { instanceUid: C2, name: 'Bluebird Bakery', companyId: null } }),
+    });
+    setFetchForTests(vspc.fn);
+    expect(JSON.parse(textOf(await call('vspc_get_company', { company: C1 })))).toEqual({
+      instanceUid: C1,
+      name: 'Acme Widgets',
+      status: 'Active',
+      companyId: '101',
+    });
+    expect(JSON.parse(textOf(await call('vspc_get_company', { company: C2 }))).companyId).toBeNull();
+  });
+
+  it('vspc_get_company still answers when the organisation cannot be read, and says why', async () => {
+    const vspc = fakeVspc({
+      [`/organizations/companies/${C1}`]: json({ data: { instanceUid: C1, name: 'Acme Widgets' } }),
+      [`/organizations/${C1}`]: json({ data: null, errors: [{ message: 'denied' }] }, 403),
+    });
+    setFetchForTests(vspc.fn);
+    const out = JSON.parse(textOf(await call('vspc_get_company', { company: C1 })));
+    expect(out).toMatchObject({ instanceUid: C1, name: 'Acme Widgets' });
+    expect(out).not.toHaveProperty('companyId');
+    expect(out.lookupErrors[0]).toMatchObject({ lookup: 'companyId', httpStatus: 403 });
   });
 });
