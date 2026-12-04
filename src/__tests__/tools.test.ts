@@ -1432,6 +1432,9 @@ describe('companyId (Autotask company ID on the VSPC organisation)', () => {
       // Not in the organisation list: unknown is not "not set", so it is left out.
       { instanceUid: A1, name: 'Not In The Organisation List', status: 'Active' },
     ]);
+    expect(out.lookupErrors).toEqual([
+      expect.objectContaining({ lookup: 'organisation list (reseller names, companyId)', error: expect.stringContaining('1 of these companies') }),
+    ]);
     await call('vspc_list_companies');
     expect(vspc.calls.filter((c) => c.path === '/organizations')).toHaveLength(1);
   });

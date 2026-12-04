@@ -148,7 +148,12 @@ export const READ_SPECS: ReadSpec[] = [
       });
       const log = new LookupLog();
       // One cached organisation list gives both the reseller names and each company's companyId.
-      const orgs = await log.safely('organisation list (reseller names, companyId)', new Names(api).organizationRecords());
+      const lookup = 'organisation list (reseller names, companyId)';
+      const orgs = await log.safely(lookup, new Names(api).organizationRecords());
+      const missing = orgs ? p.items.filter((c) => typeof c.instanceUid === 'string' && !orgs.has(c.instanceUid.toLowerCase())).length : 0;
+      if (missing > 0) {
+        log.record(lookup, new Error(`${missing} of these companies are not in the organisation list read (it may be incomplete or out of date); their companyId is left out`));
+      }
       return {
         ...log.report(),
         ...paging(p),
