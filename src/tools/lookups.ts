@@ -20,6 +20,11 @@ export function clearNameCacheForTests(): void {
   nameCache.clear();
 }
 
+/** Drops the cached organisation list of a console and key, after a write changed an organisation. */
+export function forgetOrganizations(cacheKey: string): void {
+  nameCache.delete(`${cacheKey}|organizations`);
+}
+
 /**
  * One list per console and key, reused for `ttlMs`. A failed load is never
  * kept, nor one `keep` rejects (a list read only in part).
@@ -56,6 +61,20 @@ function uidNameMap(items: { instanceUid?: string; name?: string }[]): NameMap {
   return new Map(items.filter((o) => o.instanceUid).map((o) => [String(o.instanceUid).toLowerCase(), String(o.name ?? '')]));
 }
 
+/** An organisation from GET /organizations: its name and `companyId` (the ID other systems, such as a PSA, know it by; null when not set). */
+export interface OrgRecord {
+  name: string;
+  companyId: string | null;
+}
+
+/** An organisation's companyId, or null when it is not set (VSPC returns null or ""). */
+export function companyIdOf(org: { companyId?: unknown } | null | undefined): string | null {
+  const v = org?.companyId;
+  return typeof v === 'string' && v.trim() !== '' ? v : null;
+}
+
+const derivedNames = new WeakMap<Map<string, OrgRecord>, NameMap>();
+
 /**
  * Name lookups, so results show company and server names instead of bare
  * UIDs. The organisation and backup server lists are cached for
@@ -66,11 +85,35 @@ export class Names {
 
   constructor(private readonly api: Api) {}
 
-  /** UID -> name for every organization (companies, resellers, the provider). */
-  organizations(): Promise<NameMap> {
-    return cachedNames(this.api, 'organizations', () =>
-      this.api.all<{ instanceUid?: string; name?: string }>('/organizations', {}, { maxItems: 20_000 }).then((r) => uidNameMap(r.items))
+  /**
+   * UID -> name and companyId for every organization (companies, resellers,
+   * the provider): one paged GET /organizations, cached for NAME_CACHE_TTL_MS
+   * (vspc_set_company_ids drops it after a change).
+   */
+  organizationRecords(): Promise<Map<string, OrgRecord>> {
+    return cachedValue(this.api, 'organizations', NAME_CACHE_TTL_MS, () =>
+      this.api
+        .all<{ instanceUid?: string; name?: string; companyId?: string | null }>('/organizations', {}, { maxItems: 20_000 })
+        .then(
+          (r) =>
+            new Map(
+              r.items
+                .filter((o) => o.instanceUid)
+                .map((o) => [String(o.instanceUid).toLowerCase(), { name: String(o.name ?? ''), companyId: companyIdOf(o) }])
+            )
+        )
     );
+  }
+
+  /** UID -> name for every organization (companies, resellers, the provider). */
+  async organizations(): Promise<NameMap> {
+    const records = await this.organizationRecords();
+    let names = derivedNames.get(records);
+    if (!names) {
+      names = new Map([...records].map(([uid, r]) => [uid, r.name]));
+      derivedNames.set(records, names);
+    }
+    return names;
   }
 
   /** UID -> name for every managed Veeam Backup & Replication server. */

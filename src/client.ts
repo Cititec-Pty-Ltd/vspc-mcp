@@ -165,6 +165,8 @@ export interface RequestOptions {
   requestId?: string;
   /** X-Client-Version to send instead of VSPC_API_VERSION, for endpoints added in a later API version. */
   apiVersion?: string;
+  /** JSON request body, sent with Content-Type: application/json (a JSON Patch for PATCH). */
+  body?: unknown;
 }
 
 /**
@@ -174,7 +176,7 @@ export interface RequestOptions {
  */
 export async function request<T = unknown>(
   config: VspcConfig,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PATCH',
   path: string,
   query: Query = {},
   options: RequestOptions = {}
@@ -194,7 +196,9 @@ export async function request<T = unknown>(
         Accept: 'application/json',
         'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
         ...(requestId ? { 'X-Request-id': requestId } : {}),
+        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       signal: AbortSignal.timeout(timeoutMs),
     }));
   } catch (err) {
@@ -275,7 +279,31 @@ export interface Api {
 
 /** Write access: only write tools get this. */
 export interface WriteApi {
+  /** Identifies the console and key, as Api.cacheKey, so a write can drop cached lists it changed. */
+  readonly cacheKey: string;
   post<T = unknown>(path: string, query?: Query): Promise<T>;
+  /**
+   * A GET, for a write tool that checks the current state before it writes
+   * (vspc_set_company_ids). Retried once after a short 429, like any read.
+   */
+  get<T = unknown>(path: string): Promise<T>;
+  /**
+   * One PATCH with a JSON Patch body (RFC 6902), never retried. Its X-Request-id
+   * is derived from the call's id and this path and body, so each PATCH of a
+   * batch has its own id, and the same batch sent again within 5 min repeats none.
+   */
+  patch<T = unknown>(path: string, body: JsonPatch[]): Promise<T>;
+}
+
+/** One JSON Patch operation (RFC 6902), as VSPC's JsonPatch definition. */
+export interface JsonPatch {
+  op: 'add' | 'replace' | 'test' | 'remove' | 'move' | 'copy';
+  path: string;
+  value: string;
+}
+
+function cacheKeyOf(config: VspcConfig): string {
+  return `${config.origin}|${createHash('sha256').update(config.apiKey).digest('hex').slice(0, 16)}`;
 }
 
 function pagingOf(env: VspcEnvelope<unknown>, offset: number, got: number): { total: number; count: number; offset: number } {
@@ -302,7 +330,7 @@ export function makeApi(config: VspcConfig): Api {
     return { ...pagingOf(env, offset, items.length), items };
   };
   return {
-    cacheKey: `${config.origin}|${createHash('sha256').update(config.apiKey).digest('hex').slice(0, 16)}`,
+    cacheKey: cacheKeyOf(config),
     async get<T>(path: string, query: Query = {}, options: { apiVersion?: string } = {}): Promise<T> {
       const env = await request<T>(config, 'GET', path, query, { apiVersion: options.apiVersion });
       return env.data;
@@ -328,12 +356,23 @@ export function makeApi(config: VspcConfig): Api {
 
 /**
  * Write access for one tool call. `requestId` (writeRequestId of the tool and
- * its arguments) is sent as X-Request-id; each write tool makes one POST.
+ * its arguments) is sent as X-Request-id on a POST; a PATCH sends an id
+ * derived from it and the PATCH itself (see WriteApi.patch).
  */
 export function makeWriteApi(config: VspcConfig, requestId?: string): WriteApi {
   return {
+    cacheKey: cacheKeyOf(config),
     async post<T>(path: string, query: Query = {}): Promise<T> {
       const env = await request<T>(config, 'POST', path, query, { requestId });
+      return env.data;
+    },
+    async get<T>(path: string): Promise<T> {
+      const env = await request<T>(config, 'GET', path);
+      return env.data;
+    },
+    async patch<T>(path: string, body: JsonPatch[]): Promise<T> {
+      const id = requestId ? writeRequestId(requestId, { method: 'PATCH', path, body }) : undefined;
+      const env = await request<T>(config, 'PATCH', path, {}, { requestId: id, body });
       return env.data;
     },
   };

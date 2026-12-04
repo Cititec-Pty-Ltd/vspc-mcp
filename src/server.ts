@@ -3,7 +3,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { ALL_TOOLS, dispatchToolCall } from './tools/index.js';
 import { logger } from './utils/logger.js';
 
-export const SERVER_VERSION = '0.1.0';
+export const SERVER_VERSION = '1.3.0';
 
 /** Shown to the client on connect. VCSP is the partner programme, VSPC the console these tools read. */
 export const SERVER_INSTRUCTIONS =

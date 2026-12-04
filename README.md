@@ -1,6 +1,6 @@
 # VSPC MCP server
 
-An MCP server for the [Veeam Service Provider Console](https://www.veeam.com/service-provider-console.html) (VSPC) REST API v3. VSPC sees every client's Veeam Backup & Replication servers, Veeam Agents and Veeam Backup for Microsoft 365 servers, so Claude can answer questions across all clients in one call, for example "which backups failed in the last 24 hours?". Separately named write tools can start or retry a job and acknowledge or resolve an alarm.
+An MCP server for the [Veeam Service Provider Console](https://www.veeam.com/service-provider-console.html) (VSPC) REST API v3. VSPC sees every client's Veeam Backup & Replication servers, Veeam Agents and Veeam Backup for Microsoft 365 servers, so Claude can answer questions across all clients in one call, for example "which backups failed in the last 24 hours?". Separately named write tools can start or retry a job, acknowledge or resolve an alarm, and set each company's PSA (Autotask) company ID in VSPC.
 
 **VCSP vs VSPC.** VCSP (Veeam Cloud Service Provider) is Veeam's partner programme. VSPC is the console a VCSP partner uses to manage its clients' Veeam, and it is what these tools read. Questions about either belong here. In particular, `vspc_get_license_usage` gives the licence usage (points and instances) that is reported to Veeam under the VCSP programme.
 
@@ -26,12 +26,14 @@ It uses the same framework as Cititec's other MCP servers: TypeScript, `@modelco
 
 ## Tools
 
+21 tools: 16 read tools and 5 write tools.
+
 Read tools only send GET requests. Results are trimmed to the useful fields. Company and server UIDs are turned into names, and each response is capped at 60,000 characters. `company` accepts a company's UID or its name (an exact or unique partial match). A job belongs to one company: the company it is assigned to (`mappedOrganizationUid`), or the backup server's owner (`organizationUid`) when it is not assigned. A job on a hosted server shows under, and is filtered by, that one company. It is not listed for the provider that owns the server. A company name is resolved after reading every match (up to 1,000), so an exact match always wins. The organisation and backup server name lists are cached for 5 minutes per console and key. Lists that rarely change (alarm templates, Pulse tenants, VDC Vault tenants) are cached for an hour, so a new or renamed one can take up to an hour to show. A failed or partly read lookup is never cached. Secrets in VSPC responses, such as a company's owner credentials, are never returned.
 
 | Tool | VSPC endpoint(s) |
 |------|------------------|
 | `vspc_about` | `GET /about` |
-| `vspc_list_companies` / `vspc_get_company` | `GET /organizations/companies[/{uid}]` |
+| `vspc_list_companies` / `vspc_get_company` | `GET /organizations/companies[/{uid}]`, plus each company's `companyId` (the organisation's ID for other systems, such as the PSA company ID; `null` when not set). The list takes it from the cached `GET /organizations` list it already reads for reseller names; `vspc_get_company` reads `GET /organizations/{uid}` fresh. If that read fails, `companyId` is left out and `lookupErrors` says why |
 | `vspc_list_backup_servers` | `GET /infrastructure/backupServers` (status, version with patch, role) |
 | `vspc_list_jobs` | `GET /infrastructure/backupServers[/{uid}]/jobs`, filtered by company, server, latest result, name, enabled |
 | `vspc_list_agent_jobs` | `GET /infrastructure/backupAgents/jobs` (Veeam Agent jobs and backup policies, with computer names) |
@@ -61,9 +63,9 @@ A failure count is never shown as a clean zero when data is missing:
 
 ### Write tools
 
-Each write tool makes exactly one POST to a fixed endpoint, with a validated UID and no lookups first. On the Cititec MCP host, the proposal an administrator approves is exactly what is sent. Writes are **never retried**. They need a key that is not read-only.
+Each write tool sends only what its proposal names, to fixed endpoints with validated UIDs. On the Cititec MCP host, every call is a proposal an administrator approves before anything is sent. The job and alarm tools make exactly one POST with no lookups first. `vspc_set_company_ids` reads each listed organisation first, and that read can only make it skip an item, never write something the proposal does not list. Writes are **never retried**. They need a key that is not read-only.
 
-**Idempotency.** VSPC treats `X-Request-id` as an idempotency key for 5 minutes. A write's id is derived from the tool name and its validated arguments (canonical JSON, keys sorted; SHA-256 shown as a version 8 UUID). If an identical write is sent again within 5 minutes, VSPC runs it once. Examples: a response lost on the network and sent again, or the same proposal approved twice. A different job, alarm or comment gets a different id. So does the same write more than 5 minutes later. Starting the same job twice on purpose within 5 minutes therefore runs it once. Reads send no request id.
+**Idempotency.** VSPC treats `X-Request-id` as an idempotency key for 5 minutes. A write's id is derived from the tool name and its validated arguments (canonical JSON, keys sorted; SHA-256 shown as a version 8 UUID). If an identical write is sent again within 5 minutes, VSPC runs it once. Examples: a response lost on the network and sent again, or the same proposal approved twice. A different job, alarm or comment gets a different id. So does the same write more than 5 minutes later. Starting the same job twice on purpose within 5 minutes therefore runs it once. Each PATCH of `vspc_set_company_ids` gets its own id, derived from the call's id and that PATCH's path and body. Reads send no request id.
 
 | Tool | VSPC endpoint |
 |------|---------------|
@@ -71,6 +73,16 @@ Each write tool makes exactly one POST to a fixed endpoint, with a validated UID
 | `vspc_retry_job` | `POST /infrastructure/backupServers/jobs/{jobUid}/retry` |
 | `vspc_acknowledge_alarm` | `POST /alarms/active/{alarmUid}/acknowledge?comment=...&resolveOnClients=...` |
 | `vspc_resolve_alarm` | `POST /alarms/active/{alarmUid}/resolve?comment=...&resolveOnClients=...` |
+| `vspc_set_company_ids` | Per item: `GET /organizations/{companyUid}`, then `PATCH /organizations/{companyUid}` with `[{"op":"replace","path":"/companyId","value":"<autotaskId>"}]` |
+
+**`vspc_set_company_ids`** writes each company's Autotask company ID into the VSPC organisation field `companyId` ("ID of an organization used for 3rd party applications", up to 128 characters). It takes `items`, 1 to 30 entries of `{ companyUid, autotaskId, expectedName }` (each company UID once; `autotaskId` is a positive whole number as text), and `overwrite` (default `false`). The items are handled one at a time, in order:
+
+1. Read the organisation. If its name is not `expectedName` (trimmed, case-insensitive), skip it: `name mismatch`. This guards against a wrong UID.
+2. If `companyId` already has this value, skip it: `already set`.
+3. If `companyId` has a different value and `overwrite` is `false`, skip it: `has a different companyId`, with the current value.
+4. Otherwise send one PATCH. It is never retried. A failure is that item's outcome, and the next item goes ahead.
+
+The result gives `{ companyUid, name, previous, new, outcome, reason }` per item (`outcome` is `updated`, `skipped` or `failed`; `new` is the value after the call, or `null` when it failed) and counts. The JSON Patch uses `replace`: `companyId` is always a member of the organisation (`null` when not set), so the target exists and `replace` is valid whether or not it has a value. The tool is marked idempotent (sending the same items again changes nothing more) and not destructive (it only replaces an existing value when `overwrite` is `true`). After a change, the cached organisation list is dropped, so `vspc_list_companies` shows the new values at once.
 
 ## Rate limits (Cititec fleet 429 policy)
 

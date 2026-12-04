@@ -3,7 +3,7 @@ import type { FilterExpression } from '../types.js';
 import { VspcApiError } from '../types.js';
 import { JOB_SOURCES, RESULT_STATUSES, companyFilter, findFailedJobs, groupFailures, jobBelongsTo, jobCompanyFilter, jobCompanyUid, statusFilter } from './jobs.js';
 import type { FailedJobsResult, JobSource } from './jobs.js';
-import { LookupLog, Names, SLOW_CACHE_TTL_MS, agentNames, cachedAll, cachedValue, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
+import { LookupLog, Names, SLOW_CACHE_TTL_MS, agentNames, cachedAll, cachedValue, companyIdOf, errorInfo, nameOrUid, resolveCompany } from './lookups.js';
 import type { ErrorInfo } from './lookups.js';
 import type { ParamSpec, ReadSpec } from './spec.js';
 import { InputError, hoursAgo, oneLine, pick, timeOf } from './shared.js';
@@ -130,7 +130,7 @@ export const READ_SPECS: ReadSpec[] = [
     name: 'vspc_list_companies',
     kind: 'read',
     description:
-      'Companies (clients) managed in VSPC, sorted by name: UID, name, status. Use a UID or name from here as `company` in the other tools.',
+      'Companies (clients) managed in VSPC, sorted by name: UID, name, status, and companyId (the organisation\'s ID for other systems, e.g. the PSA company ID; null when not set). Use a UID or name from here as `company` in the other tools.',
     params: {
       name: NAME,
       status: { type: 'string', enum: COMPANY_STATUSES, description: 'Only companies with this status.' },
@@ -147,27 +147,40 @@ export const READ_SPECS: ReadSpec[] = [
         offset: args.offset as number,
       });
       const log = new LookupLog();
-      const resellers = await log.safely('reseller names', new Names(api).organizations());
+      // One cached organisation list gives both the reseller names and each company's companyId.
+      const orgs = await log.safely('organisation list (reseller names, companyId)', new Names(api).organizationRecords());
       return {
         ...log.report(),
         ...paging(p),
-        companies: p.items.map((c) => ({
-          ...pick(c, ['instanceUid', 'name', 'status']),
-          ...(c.resellerUid ? { reseller: nameOrUid(resellers, c.resellerUid) } : {}),
-        })),
+        companies: p.items.map((c) => {
+          const uid = typeof c.instanceUid === 'string' ? c.instanceUid.toLowerCase() : '';
+          const reseller = typeof c.resellerUid === 'string' ? orgs?.get(c.resellerUid.toLowerCase())?.name || c.resellerUid : undefined;
+          return {
+            ...pick(c, ['instanceUid', 'name', 'status']),
+            // Left out (not null) when the organisation list could not be read: lookupErrors says why.
+            ...(orgs ? { companyId: orgs.get(uid)?.companyId ?? null } : {}),
+            ...(reseller ? { reseller } : {}),
+          };
+        }),
       };
     },
   },
   {
     name: 'vspc_get_company',
     kind: 'read',
-    description: 'One company: status, reseller, subscription plan, services enabled for it (owner credentials are never returned).',
+    description:
+      'One company: status, reseller, subscription plan, services enabled for it (owner credentials are never returned), and companyId (the organisation\'s ID for other systems, e.g. the PSA company ID; null when not set).',
     params: { company: { ...COMPANY, required: true, description: 'Company UID or name.' } },
     run: async (args, api) => {
       const { uid } = (await companyOf(api, args))!;
-      const c = await api.get<Record<string, unknown>>(`/organizations/companies/${uid}`);
+      const log = new LookupLog();
+      const [c, org] = await Promise.all([
+        api.get<Record<string, unknown>>(`/organizations/companies/${uid}`),
+        // companyId is on the organisation, not the company; read fresh, not from the cached list.
+        log.safely('companyId', api.get<{ companyId?: unknown }>(`/organizations/${uid}`)),
+      ]);
       const { ownerCredentials: _hidden, _embedded: _e, ...rest } = c ?? {};
-      return rest;
+      return { ...log.report(), ...rest, ...(org !== undefined ? { companyId: companyIdOf(org) } : {}) };
     },
   },
   {
