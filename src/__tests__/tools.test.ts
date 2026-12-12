@@ -1046,6 +1046,30 @@ describe('writes', () => {
     expect(JSON.parse(textOf(r))).toMatchObject({ requested: 'acknowledge', accepted: true });
     expect(textOf(await call('vspc_acknowledge_alarm', { alarm_uid: AL1 }))).toContain('comment is required');
   });
+
+  it('resolves an alarm with its comment, and on the client portal only when asked', async () => {
+    const seen: string[] = [];
+    const vspc = fakeVspc({
+      [`POST /alarms/active/${AL1}/resolve`]: (url: URL) => {
+        expect(url.searchParams.get('comment')).toBe('Fixed the repository path');
+        seen.push(String(url.searchParams.get('resolveOnClients')));
+        return json({ data: { instanceUid: AL1 } });
+      },
+    });
+    setFetchForTests(vspc.fn);
+    const r = await call('vspc_resolve_alarm', { alarm_uid: AL1, comment: 'Fixed the repository path' });
+    expect(JSON.parse(textOf(r))).toMatchObject({ requested: 'resolve', alarmUid: AL1, accepted: true });
+    await call('vspc_resolve_alarm', { alarm_uid: AL1, comment: 'Fixed the repository path', on_client_portal: true });
+    expect(seen).toEqual(['false', 'true']);
+  });
+
+  it('refuses to resolve without a comment or with a malformed alarm UID, sending nothing', async () => {
+    const vspc = fakeVspc({});
+    setFetchForTests(vspc.fn);
+    expect(textOf(await call('vspc_resolve_alarm', { alarm_uid: AL1 }))).toContain('comment is required');
+    expect((await call('vspc_resolve_alarm', { alarm_uid: 'not-a-uid', comment: 'x' })).isError).toBe(true);
+    expect(vspc.fn).not.toHaveBeenCalled();
+  });
 });
 
 describe('REST API 3.7 reads (VDC Vault, VDC usage, labels)', () => {
