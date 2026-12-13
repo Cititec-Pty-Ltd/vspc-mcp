@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { logger } from './utils/logger.js';
-import { fetchWithRateLimitRetry } from './rate-limit.js';
+import { fetchWithRateLimitRetry, sleep } from './rate-limit.js';
 import type { FetchFn } from './rate-limit.js';
 import { VspcApiError, VspcAuthError, VspcRateLimitError } from './types.js';
 import type { FilterExpression, SortExpression, VspcConfig, VspcEnvelope } from './types.js';
@@ -11,6 +11,23 @@ import type { FilterExpression, SortExpression, VspcConfig, VspcEnvelope } from 
 const MAX_RESPONSE_CHARS = 25_000_000;
 /** Wait reported for a 429 that does not say how long. */
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
+/** Time allowed for one attempt of a write, or of a request given its own timeoutMs. */
+const DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * Time allowed for each of the (at most two) attempts of a read. Two attempts plus the pause
+ * between them stay under 45 s, inside the MCP host's 60 s deadline for a tool call.
+ */
+export const READ_ATTEMPT_TIMEOUT_MS = 20_000;
+/** Pause before the second attempt of a read that timed out or lost its connection. */
+export const READ_RETRY_PAUSE_MS = 1_000;
+/** Connection failures worth one more try: a timeout or a dropped connection, never DNS, TLS or a refusal. */
+const TRANSIENT_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+
+function isTransient(err: unknown): boolean {
+  const e = err as Error & { cause?: { code?: string } };
+  return e?.name === 'TimeoutError' || TRANSIENT_CODES.has(e?.cause?.code ?? '');
+}
+
 /** VSPC's largest page. */
 export const MAX_PAGE = 500;
 /**
@@ -181,28 +198,39 @@ export async function request<T = unknown>(
   query: Query = {},
   options: RequestOptions = {}
 ): Promise<VspcEnvelope<T>> {
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  // A read without its own timeout gets two shorter attempts, so a brief network drop does not fail the call.
+  const retryTransient = method === 'GET' && options.timeoutMs === undefined;
+  const timeoutMs = options.timeoutMs ?? (retryTransient ? READ_ATTEMPT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   const url = buildUrl(config.origin, path, query);
   const label = `${method} ${path}`;
   const readOnly = method === 'GET';
   // A write carries an idempotency key: VSPC treats a repeat with the same id within 5 minutes as the same request.
   const requestId = readOnly ? undefined : (options.requestId ?? randomUUID());
   let result;
-  try {
-    result = await fetchWithRateLimitRetry(fetchFor(config), url, label, readOnly, () => ({
-      method,
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        Accept: 'application/json',
-        'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
-        ...(requestId ? { 'X-Request-id': requestId } : {}),
-        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-      signal: AbortSignal.timeout(timeoutMs),
-    }));
-  } catch (err) {
-    throw new VspcApiError(`VSPC ${label} ${describeNetworkError(err, config)}`);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      result = await fetchWithRateLimitRetry(fetchFor(config), url, label, readOnly, () => ({
+        method,
+        headers: {
+          Authorization: `Bearer ${config.apiKey}`,
+          Accept: 'application/json',
+          'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
+          ...(requestId ? { 'X-Request-id': requestId } : {}),
+          ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      }));
+      break;
+    } catch (err) {
+      if (retryTransient && attempt === 1 && isTransient(err)) {
+        logger.warn('VSPC read failed on the network; trying once more', { request: label, reason: describeNetworkError(err, config) });
+        await sleep(READ_RETRY_PAUSE_MS);
+        continue;
+      }
+      const tries = retryTransient && attempt === 2 ? ' (tried twice)' : '';
+      throw new VspcApiError(`VSPC ${label} ${describeNetworkError(err, config)}${tries}`);
+    }
   }
   const { res } = result;
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_SPECS, ALL_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, dispatchToolCall } from '../tools/index.js';
 import { SERVER_INSTRUCTIONS } from '../server.js';
-import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId } from '../client.js';
+import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId, request, READ_ATTEMPT_TIMEOUT_MS, READ_RETRY_PAUSE_MS } from '../client.js';
 import { baseJobName, groupFailures } from '../tools/jobs.js';
 import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
@@ -1510,5 +1510,56 @@ describe('companyId (Autotask company ID on the VSPC organisation)', () => {
     expect(out).toMatchObject({ instanceUid: C1, name: 'Acme Widgets' });
     expect(out).not.toHaveProperty('companyId');
     expect(out.lookupErrors[0]).toMatchObject({ lookup: 'companyId', httpStatus: 403 });
+  });
+});
+
+describe('read retry on a network blip', () => {
+  const timeout = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+
+  it('tries a read once more after a timeout', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fn = vi.fn(async () => {
+      if (n++ === 0) throw timeout();
+      return json({ data: { serverVersion: '9.1' } });
+    });
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    const r = await p;
+    expect(r.isError).toBeUndefined();
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('says it tried twice when both attempts time out', async () => {
+    vi.useFakeTimers();
+    const fn = vi.fn(async () => { throw timeout(); });
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    expect(textOf(await p)).toContain('GET /about timed out (tried twice)');
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a dropped connection but not a refused one', async () => {
+    vi.useFakeTimers();
+    const reset = vi.fn(async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', message: 'socket hang up' } }); });
+    setFetchForTests(reset);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    await p;
+    expect(reset).toHaveBeenCalledTimes(2);
+    const refused = vi.fn(async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED', message: 'connect refused' } }); });
+    setFetchForTests(refused);
+    await call('vspc_about');
+    expect(refused).toHaveBeenCalledTimes(1);
+  });
+
+  it('never retries a write, and gives reads a shorter timeout per attempt', async () => {
+    const fn = vi.fn(async () => { throw timeout(); });
+    setFetchForTests(fn);
+    await expect(runWithConfig(config, () => request(config, 'POST', '/alarms/x/acknowledge'))).rejects.toThrow(/timed out$/);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(READ_ATTEMPT_TIMEOUT_MS * 2 + READ_RETRY_PAUSE_MS).toBeLessThan(60_000);
   });
 });
