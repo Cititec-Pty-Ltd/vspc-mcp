@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_SPECS, ALL_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, dispatchToolCall } from '../tools/index.js';
 import { SERVER_INSTRUCTIONS } from '../server.js';
-import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId, request, READ_ATTEMPT_TIMEOUT_MS, READ_RETRY_PAUSE_MS } from '../client.js';
+import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId, request, READ_ATTEMPT_TIMEOUT_MS, READ_RETRY_PAUSE_MS, READ_BUDGET_MS } from '../client.js';
 import { baseJobName, groupFailures } from '../tools/jobs.js';
 import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
@@ -1560,6 +1560,39 @@ describe('read retry on a network blip', () => {
     setFetchForTests(fn);
     await expect(runWithConfig(config, () => request(config, 'POST', '/alarms/x/acknowledge'))).rejects.toThrow(/timed out$/);
     expect(fn).toHaveBeenCalledTimes(1);
-    expect(READ_ATTEMPT_TIMEOUT_MS * 2 + READ_RETRY_PAUSE_MS).toBeLessThan(60_000);
+    expect(READ_BUDGET_MS).toBeLessThan(60_000);
+    expect(READ_ATTEMPT_TIMEOUT_MS).toBeLessThan(READ_BUDGET_MS);
+  });
+
+  it('retries a read whose body stalls after the headers arrive', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fn = vi.fn(async () => {
+      const res = json({ data: { serverVersion: '9.1' } });
+      if (n++ === 0) Object.defineProperty(res, 'text', { value: async () => { throw timeout(); } });
+      return res;
+    });
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    const r = await p;
+    expect(r.isError).toBeUndefined();
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips a rate-limit wait that would run past the read budget', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fn = vi.fn(async () => {
+      if (n++ === 0) { await new Promise((r) => setTimeout(r, READ_ATTEMPT_TIMEOUT_MS)); throw timeout(); }
+      await new Promise((r) => setTimeout(r, 19_000));
+      return json({ errors: [{ type: 'transport', code: 429, retryAfter: 10 }] }, 429);
+    });
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_ATTEMPT_TIMEOUT_MS + READ_RETRY_PAUSE_MS + 19_000);
+    const r = await p;
+    expect(textOf(r)).toMatch(/rate-limited/);
+    expect(fn).toHaveBeenCalledTimes(2);
   });
 });

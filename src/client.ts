@@ -20,6 +20,8 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 export const READ_ATTEMPT_TIMEOUT_MS = 20_000;
 /** Pause before the second attempt of a read that timed out or lost its connection. */
 export const READ_RETRY_PAUSE_MS = 1_000;
+/** One read's whole budget, across both attempts and any rate-limit wait: under the host's 60 s deadline. */
+export const READ_BUDGET_MS = 45_000;
 /** Connection failures worth one more try: a timeout or a dropped connection, never DNS, TLS or a refusal. */
 const TRANSIENT_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 
@@ -191,6 +193,20 @@ export interface RequestOptions {
  * may be retried once after a short 429; writes never are.
  * Errors carry the method, path, status and VSPC's message, never the key.
  */
+/** The response body, refusing one larger than MAX_RESPONSE_CHARS. */
+async function readBody(result: { res: Response; body?: string }, label: string): Promise<string> {
+  const { res } = result;
+  if (result.body !== undefined) return result.body;
+  const length = Number(res.headers.get('content-length') ?? '0');
+  if (length > MAX_RESPONSE_CHARS) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new VspcApiError(`VSPC ${label}: response too large (${length} bytes)`, res.status);
+  }
+  const text = await res.text();
+  if (text.length > MAX_RESPONSE_CHARS) throw new VspcApiError(`VSPC ${label}: response too large`, res.status);
+  return text;
+}
+
 export async function request<T = unknown>(
   config: VspcConfig,
   method: 'GET' | 'POST' | 'PATCH',
@@ -206,7 +222,11 @@ export async function request<T = unknown>(
   const readOnly = method === 'GET';
   // A write carries an idempotency key: VSPC treats a repeat with the same id within 5 minutes as the same request.
   const requestId = readOnly ? undefined : (options.requestId ?? randomUUID());
+  // Every attempt, rate-limit retry and body read of one read shares this deadline.
+  const deadline = retryTransient ? Date.now() + READ_BUDGET_MS : undefined;
+  const attemptTimeout = () => (deadline === undefined ? timeoutMs : Math.max(1, Math.min(timeoutMs, deadline - Date.now())));
   let result;
+  let text: string;
   for (let attempt = 1; ; attempt++) {
     try {
       result = await fetchWithRateLimitRetry(fetchFor(config), url, label, readOnly, () => ({
@@ -219,11 +239,15 @@ export async function request<T = unknown>(
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-        signal: AbortSignal.timeout(timeoutMs),
-      }));
+        signal: AbortSignal.timeout(attemptTimeout()),
+      }), deadline);
+      // The body is read inside the attempt, so a connection that stalls after the headers is retried too.
+      text = await readBody(result, label);
       break;
     } catch (err) {
-      if (retryTransient && attempt === 1 && isTransient(err)) {
+      if (err instanceof VspcApiError) throw err;
+      const budgetLeft = deadline === undefined ? 0 : deadline - Date.now() - READ_RETRY_PAUSE_MS;
+      if (retryTransient && attempt === 1 && isTransient(err) && budgetLeft >= 5_000) {
         logger.warn('VSPC read failed on the network; trying once more', { request: label, reason: describeNetworkError(err, config) });
         await sleep(READ_RETRY_PAUSE_MS);
         continue;
@@ -238,14 +262,6 @@ export async function request<T = unknown>(
     const wait = result.retryAfterMs !== undefined ? Math.max(1, Math.ceil(result.retryAfterMs / 1000)) : DEFAULT_RETRY_AFTER_SECONDS;
     throw new VspcRateLimitError(`VSPC rate-limited the request (HTTP ${res.status}): ${label}. Try again in ${wait} s.`, wait);
   }
-
-  const length = Number(res.headers.get('content-length') ?? '0');
-  if (length > MAX_RESPONSE_CHARS) {
-    await res.body?.cancel().catch(() => undefined);
-    throw new VspcApiError(`VSPC ${label}: response too large (${length} bytes)`, res.status);
-  }
-  const text = result.body ?? (await res.text());
-  if (text.length > MAX_RESPONSE_CHARS) throw new VspcApiError(`VSPC ${label}: response too large`, res.status);
 
   if (res.status === 401 || res.status === 403) {
     const { message } = errorDetail(text, config);
