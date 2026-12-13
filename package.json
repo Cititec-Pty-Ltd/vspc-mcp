@@ -34,7 +34,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "undici": "^7.30.0"
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@semantic-release/changelog": "^7.0.0",
