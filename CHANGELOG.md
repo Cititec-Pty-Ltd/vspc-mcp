@@ -1,0 +1,67 @@
+# Changelog
+
+Releases are cut by semantic-release from the commit messages on `main` (the
+"Cititec release" workflow), which publishes the image to
+`ghcr.io/cititec-pty-ltd/vspc-mcp`. Add an entry under Unreleased in the PR
+that makes the change; it moves under the version number when that release is
+cut.
+
+## Unreleased
+
+- **Reads retry once after a network drop.** A read (GET) that times out or
+  loses its connection (reset, broken pipe, socket closed, connect, header or
+  body timeout) is tried once more after a 1 s pause; the error then ends
+  "(tried twice)". A refused connection, a DNS failure or a certificate error
+  is not retried, and writes are never retried.
+- **One time budget per read.** Each attempt waits at most 20 s, and both
+  attempts, any VSPC rate-limit wait and reading the response share one 45 s
+  budget, so a read always answers within the MCP host's 60 s limit. A
+  rate-limit wait that would run past the budget is not taken, and the second
+  attempt only starts with at least 5 s left.
+- The response body is read inside the attempt, so a connection that stalls
+  after the headers arrive is retried too.
+
+## 1.3.0 (4 December 2026)
+
+- New write tool `vspc_set_company_ids`: sets each listed organisation's
+  `companyId` (its Autotask company ID), reading it first and skipping any
+  item that no longer matches.
+- Company reads (`vspc_list_companies`, `vspc_get_company`) include
+  `companyId`.
+
+## 1.2.1 (3 December 2026)
+
+- A console without VDC Vault reports that as a note, not an error.
+
+## 1.2.0 (3 December 2026)
+
+- Reads VDC Vault storage vaults, monthly VDC usage and labels (REST API
+  3.7): `vspc_list_vdc_vaults`, `vspc_get_vdc_usage`, `vspc_list_labels`.
+- VDC usage is not narrowed when the tenant list is only partly read.
+- Rarely changing lists are cached for an hour.
+
+## 1.1.0 (20 November 2026)
+
+- Findable as VCSP (Veeam Cloud Service Provider) as well as VSPC.
+- Failure tools never report a clean zero when a source could not be read.
+- A failed lookup keeps why it failed (HTTP status, rate limit, network)
+  instead of a fixed message.
+- Every fallback to a UID is reported, including agent names.
+
+## 1.0.0 (20 November 2026)
+
+First release: a read-mostly MCP server for Veeam Service Provider Console
+9.1 (REST API v3) covering companies, backup servers, jobs and failures,
+protected VMs, agents, alarms, licensing and backup policies, with write tools
+for acknowledging and resolving alarms and starting or retrying jobs.
+
+- A failed or incomplete name lookup keeps the UID.
+- Alarm paging stays right with the hours filter.
+- A write's `X-Request-id` comes from the tool and its arguments, so a repeat
+  within 5 minutes is the same request.
+- Jobs are filtered by their effective company only (the mapped company
+  first).
+- Licence usage keeps and totals new and rental units.
+- Company names are resolved over every match and cached for 5 minutes.
+- Sends `X-Client-Version` 3.6.1, and on HTTP 429 reads `retryAfter` from
+  VSPC's `errors[]`.
