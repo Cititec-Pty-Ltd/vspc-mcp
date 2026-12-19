@@ -84,7 +84,7 @@ jobs:
           # semantic-release can tag locally and then fail to push the tag (a network timeout), and this
           # step runs anyway (continue-on-error above). Build only a release whose tag is on GitHub, so an
           # image never carries a version with no matching tag or GitHub release.
-          if [ -n "$tag" ] && ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+          if [ -n "$tag" ] && ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
             echo "::error::$tag was created on this runner but is not on GitHub (the tag push failed). No image was built. Re-run this workflow."
             exit 1
           fi
