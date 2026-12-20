@@ -45,6 +45,20 @@ const DNS_HINT =
 const TLS_HINT =
   ' If the console uses a self-signed certificate or one issued for another name, set VSPC_ACCEPT_SELF_SIGNED=true.';
 
+const REDIRECT_HINT =
+  ' Redirects are not followed, so the API key is never sent to another address. Set VSPC_URL to the console\'s own https address and port.';
+
+/** A 3xx answer, which a fetch that does not apply `redirect: 'error'` itself would hand back. */
+function isRedirect(status: number): boolean {
+  return [301, 302, 303, 307, 308].includes(status);
+}
+
+/** fetch() rejects a redirect (`redirect: 'error'`) with a TypeError whose cause says "unexpected redirect". */
+function isRedirectError(err: unknown): boolean {
+  const e = err as Error & { cause?: { message?: string } };
+  return e?.name !== 'TimeoutError' && /\bredirect/i.test(`${e?.cause?.message ?? ''} ${e?.message ?? ''}`);
+}
+
 // Request-scoped configuration, for tests and embedding. The MCP host uses the
 // process environment (the service's env file).
 const configStore = new AsyncLocalStorage<VspcConfig>();
@@ -239,13 +253,20 @@ export async function request<T = unknown>(
           ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        // Never follow a redirect: the key would be sent again to wherever it points.
+        redirect: 'error',
         signal: AbortSignal.timeout(attemptTimeout()),
       }), deadline);
       // The body is read inside the attempt, so a connection that stalls after the headers is retried too.
+      if (isRedirect(result.res.status)) {
+        await result.res.body?.cancel().catch(() => undefined);
+        throw new VspcApiError(`VSPC ${label} was redirected (HTTP ${result.res.status}).${REDIRECT_HINT}`, result.res.status);
+      }
       text = await readBody(result, label);
       break;
     } catch (err) {
       if (err instanceof VspcApiError) throw err;
+      if (isRedirectError(err)) throw new VspcApiError(`VSPC ${label} was redirected.${REDIRECT_HINT}`);
       const budgetLeft = deadline === undefined ? 0 : deadline - Date.now() - READ_RETRY_PAUSE_MS;
       if (retryTransient && attempt === 1 && isTransient(err) && budgetLeft >= 5_000) {
         logger.warn('VSPC read failed on the network; trying once more', { request: label, reason: describeNetworkError(err, config) });

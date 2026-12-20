@@ -10,6 +10,13 @@ export function textOf(result: CallToolResult): string {
   return block.text;
 }
 
+/** The JSON inside a <vspc-data> block (or the whole text when unwrapped). */
+export function dataOf(result: CallToolResult): any {
+  const text = textOf(result);
+  const m = /^<vspc-data>\n([\s\S]*)\n<\/vspc-data>\n/.exec(text);
+  return JSON.parse(m ? m[1] : text);
+}
+
 export function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 }

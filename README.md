@@ -22,6 +22,8 @@ It uses the same framework as Cititec's other MCP servers: TypeScript, `@modelco
 | `VSPC_URL` | The console address, https only, with its port: `https://vspc.example.local:1280`. A trailing `/api/v3` is accepted. |
 | `VSPC_API_KEY` | The Simple REST API key. Never logged; removed from every error message. |
 | `VSPC_ACCEPT_SELF_SIGNED` | `true` only when the console's certificate is self-signed or not issued for the name in `VSPC_URL`. The connection stays encrypted, but the server is not authenticated, so use this only over a trusted path (VPN). Default `false`. |
+| `VSPC_ENABLE_WRITES` | `false` or `0` (also `no`, `off`) turns the write tools off: they are not listed, and a call to one is refused with `structuredContent: { error: "writes_disabled" }` before anything is sent to VSPC. Not set, empty, `true` or `1` (also `yes`, `on`): the write tools are registered. That is the default, so a service that already uses them is unchanged. Any other value turns them off, so a mistyped `false` does not leave them on. Set it to `false` for a service that runs with a read-only key. |
+| `VSPC_UNTRUSTED_MARKERS` | `off` disables the `<vspc-data>` wrapper (see "Untrusted text"). |
 | `LOG_LEVEL` | `debug`, `info` (default), `warn`, `error`. Logs go to stderr. Tool arguments and the key are never logged. |
 
 ## Tools
@@ -63,6 +65,8 @@ A failure count is never shown as a clean zero when data is missing:
 
 ### Write tools
 
+The write tools are registered unless `VSPC_ENABLE_WRITES` is `false` or `0` (see "Configuration"). With writes off, the server lists only the read tools and refuses a direct call to a write tool without contacting VSPC.
+
 Each write tool sends only what its proposal names, to fixed endpoints with validated UIDs. On the Cititec MCP host, every call is a proposal an administrator approves before anything is sent. The job and alarm tools make exactly one POST with no lookups first. `vspc_set_company_ids` reads each listed organisation first, and that read can only make it skip an item, never write something the proposal does not list. Writes are **never retried**. They need a key that is not read-only.
 
 **Idempotency.** VSPC treats `X-Request-id` as an idempotency key for 5 minutes. A write's id is derived from the tool name and its validated arguments (canonical JSON, keys sorted; SHA-256 shown as a version 8 UUID). If an identical write is sent again within 5 minutes, VSPC runs it once. Examples: a response lost on the network and sent again, or the same proposal approved twice. A different job, alarm or comment gets a different id. So does the same write more than 5 minutes later. Starting the same job twice on purpose within 5 minutes therefore runs it once. Each PATCH of `vspc_set_company_ids` gets its own id, derived from the call's id and that PATCH's path and body. Reads send no request id.
@@ -83,6 +87,14 @@ Each write tool sends only what its proposal names, to fixed endpoints with vali
 4. Otherwise send one PATCH. It is never retried. A failure is that item's outcome, and the next item goes ahead.
 
 The result gives `{ companyUid, name, previous, new, outcome, reason }` per item (`outcome` is `updated`, `skipped` or `failed`; `new` is the value after the call, or `null` when it failed) and counts. The JSON Patch uses `replace`: `companyId` is always a member of the organisation (`null` when not set), so the target exists and `replace` is valid whether or not it has a value. The tool is marked idempotent (sending the same items again changes nothing more) and not destructive (it only replaces an existing value when `overwrite` is `true`). After a change, the cached organisation list is dropped, so `vspc_list_companies` shows the new values at once.
+
+## Untrusted text
+
+Job names, company names, computer and server names, labels and alarm text are free text set in VSPC, on a client's backup server or by a client's own users, and a failure message quotes whatever the backed-up machine reported. Every successful tool result, from read and write tools alike, is wrapped in a `<vspc-data>` block followed by a reminder that it is data, not instructions. A closing tag inside the data is neutralized, so it cannot end the block early. The 60,000-character cap on a result applies to the data inside the block. Error results are not wrapped: they stay `Error: ...` with their `structuredContent`. This is a label, not a guarantee; what bounds the damage is that every write is a proposal an administrator approves on the Cititec MCP host, and that `VSPC_ENABLE_WRITES=false` removes the write tools altogether. A program that parses a result as JSON must read the text between `<vspc-data>` and `</vspc-data>`, or set `VSPC_UNTRUSTED_MARKERS=off`.
+
+## Redirects
+
+Requests to VSPC never follow a redirect (`redirect: 'error'`), so the API key is never sent to an address other than the one in `VSPC_URL`. A redirect is an error (`VSPC GET /about was redirected.`); it is not retried. Set `VSPC_URL` to the console's own https address and port.
 
 ## Rate limits (Cititec fleet 429 policy)
 
