@@ -8,6 +8,21 @@ cut.
 
 ## Unreleased
 
+- **Tool results are labelled as untrusted data.** Every successful result is
+  wrapped in a `<vspc-data>` block followed by a notice that it is data, not
+  instructions (job names, company names, alarm text and failure messages are
+  free text written by other people). A closing tag inside the data is
+  neutralized. The 60,000-character cap is unchanged and applies inside the
+  block. Error results are unchanged. **A program that parses a result as JSON
+  must now read the text inside the block**, or set
+  `VSPC_UNTRUSTED_MARKERS=off`.
+- **Redirects are refused.** Requests to VSPC use `redirect: 'error'`, so the
+  API key is never sent again to a redirect target. A redirect gives the error
+  "was redirected" and is not retried. A `VSPC_URL` that only worked through a
+  redirect must be changed to the console's own address.
+- **New `VSPC_ENABLE_WRITES`.** `false` or `0` removes the write tools: they
+  are not listed and a direct call is refused (`writes_disabled`) before
+  anything is sent. Not set, the write tools are registered as before.
 - **Reads retry once after a network drop.** A read (GET) that times out or
   loses its connection (reset, broken pipe, socket closed, connect, header or
   body timeout) is tried once more after a 1 s pause; the error then ends

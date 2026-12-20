@@ -1,6 +1,6 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { ALL_TOOLS, dispatchToolCall } from './tools/index.js';
+import { dispatchToolCall, enabledTools } from './tools/index.js';
 import { logger } from './utils/logger.js';
 
 export const SERVER_VERSION = '1.3.0';
@@ -21,7 +21,7 @@ export function createServer(): Server {
     }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ALL_TOOLS }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: enabledTools() }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;

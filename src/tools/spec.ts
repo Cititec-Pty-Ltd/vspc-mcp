@@ -3,7 +3,7 @@ import { ConfigError, getConfig, makeApi, makeWriteApi, scrub, writeRequestId } 
 import type { Api, WriteApi } from '../client.js';
 import { VspcAuthError, VspcRateLimitError } from '../types.js';
 import type { CallToolResult } from './types.js';
-import { InputError, errorResult, missingConfigResult, redactSecrets, textResult, toUuid } from './shared.js';
+import { InputError, errorResult, missingConfigResult, redactSecrets, toUuid, untrustedResult } from './shared.js';
 
 /**
  * Every tool is a row in a table: a name, typed parameters, and a `run`
@@ -253,7 +253,8 @@ export async function runSpec(spec: ToolSpec, args: Record<string, unknown>): Pr
       spec.kind === 'read'
         ? await spec.run(valid, makeApi(config))
         : await spec.run(valid, makeWriteApi(config, writeRequestId(spec.name, valid)));
-    return textResult(redactSecrets(out));
+    // Every result carries text set in VSPC or on client systems, so every result is labelled as data.
+    return untrustedResult(redactSecrets(out));
   } catch (err) {
     const message = scrub((err as Error).message, config);
     if (err instanceof VspcRateLimitError) {
