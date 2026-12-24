@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
 
+# Read-only token: the tests need nothing more than the code.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test on Node.js ${{ matrix.node-version }}
