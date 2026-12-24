@@ -23,6 +23,9 @@ RUN addgroup -g 1001 -S vspc && \
 
 WORKDIR /app
 
+# Apache-2.0 asks that anyone who gets the image also gets the licence and notices.
+COPY LICENSE NOTICE ./
+
 COPY --from=builder /app/package.json ./
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
