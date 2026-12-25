@@ -8,6 +8,8 @@ cut.
 
 ## Unreleased
 
+- **Stays on HTTP/1.1 with undici 8.** undici 8 uses HTTP/2 when the server offers
+  it, which can fail a request sent as the console closes an idle connection.
 - **Tool results are labelled as untrusted data.** Every successful result is
   wrapped in a `<vspc-data>` block followed by a notice that it is data, not
   instructions (job names, company names, alarm text and failure messages are

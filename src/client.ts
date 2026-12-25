@@ -110,6 +110,7 @@ export function scrub(text: string, config: Pick<VspcConfig, 'apiKey'>): string 
 
 // --- HTTP ------------------------------------------------------------------------------------
 
+let secureAgent: Agent | undefined;
 let insecureAgent: Agent | undefined;
 let fetchOverride: FetchFn | undefined;
 
@@ -120,9 +121,11 @@ export function setFetchForTests(fn?: FetchFn): void {
 
 function fetchFor(config: VspcConfig): FetchFn {
   if (fetchOverride) return fetchOverride;
-  if (!config.acceptSelfSigned) return undiciFetch as unknown as FetchFn;
-  insecureAgent ??= new Agent({ connect: { rejectUnauthorized: false } });
-  const agent = insecureAgent;
+  // HTTP/1.1 only. undici 8 would otherwise use HTTP/2 when the console offers it, where a write sent
+  // just as the console closes an idle connection fails, and a reset read is not retried.
+  const agent = config.acceptSelfSigned
+    ? (insecureAgent ??= new Agent({ allowH2: false, connect: { rejectUnauthorized: false } }))
+    : (secureAgent ??= new Agent({ allowH2: false }));
   return (url, init) => undiciFetch(url, { ...(init as object), dispatcher: agent } as never) as unknown as Promise<Response>;
 }
 
