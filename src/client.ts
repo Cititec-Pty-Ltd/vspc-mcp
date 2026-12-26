@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { logger } from './utils/logger.js';
-import { fetchWithRateLimitRetry, sleep } from './rate-limit.js';
+import { fetchWithRateLimitRetry, sleep, routeTemplate } from './rate-limit.js';
 import type { FetchFn } from './rate-limit.js';
 import { VspcApiError, VspcAuthError, VspcRateLimitError } from './types.js';
 import type { FilterExpression, SortExpression, VspcConfig, VspcEnvelope } from './types.js';
@@ -272,7 +272,7 @@ export async function request<T = unknown>(
       if (isRedirectError(err)) throw new VspcApiError(`VSPC ${label} was redirected.${REDIRECT_HINT}`);
       const budgetLeft = deadline === undefined ? 0 : deadline - Date.now() - READ_RETRY_PAUSE_MS;
       if (retryTransient && attempt === 1 && isTransient(err) && budgetLeft >= 5_000) {
-        logger.warn('VSPC read failed on the network; trying once more', { request: label, reason: describeNetworkError(err, config) });
+        logger.warn('VSPC read failed on the network; trying once more', { request: routeTemplate(label), reason: describeNetworkError(err, config) });
         await sleep(READ_RETRY_PAUSE_MS);
         continue;
       }

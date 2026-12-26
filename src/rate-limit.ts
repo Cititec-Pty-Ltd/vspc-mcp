@@ -60,6 +60,26 @@ export function retryDelayMs(attempt: number, retryAfterMs: number | undefined):
   return retryAfterMs;
 }
 
+/** Path segments that are fixed parts of the API, safe to log as they are. */
+const STATIC_PATH_SEGMENTS = new Set([
+  'about', 'alarms', 'active', 'acknowledge', 'resolve', 'templates', 'configuration',
+  'backupPolicies', 'infrastructure', 'backupAgents', 'backupServers', 'jobs', 'retry', 'start',
+  'jobSessionHeatmap', 'vb365Servers', 'organizations', 'labels', 'licensing', 'console', 'usage',
+  'companies', 'protectedWorkloads', 'virtualMachines', 'pulse', 'monthlyUsages', 'tenants',
+  'vdcVault', 'storageVaults',
+]);
+
+/**
+ * A request label ("GET /path") for logging: any query string is dropped and every segment that is
+ * not a known fixed one (a record ID) becomes '{param}', so identifiers do not reach the logs.
+ * A new endpoint missing from the list above is only logged less precisely.
+ */
+export function routeTemplate(label: string): string {
+  return (label.split(/[?#]/, 1)[0] ?? '').replace(/\/([^/\s]+)/g, (whole, segment: string) =>
+    STATIC_PATH_SEGMENTS.has(segment) ? whole : '/{param}'
+  );
+}
+
 export const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -105,7 +125,7 @@ export async function fetchWithRateLimitRetry(
     const delay = retryDelayMs(attempt, retryAfterMs);
     if (delay === undefined) return result;
     if (deadline !== undefined && Date.now() + delay >= deadline) return result;
-    logger.warn('VSPC asked us to slow down; retrying', { status: res.status, request: label, delayMs: delay });
+    logger.warn('VSPC asked us to slow down; retrying', { status: res.status, request: routeTemplate(label), delayMs: delay });
     await sleep(delay);
     result = await inspect(await fetchFn(url, makeInit()));
   }
