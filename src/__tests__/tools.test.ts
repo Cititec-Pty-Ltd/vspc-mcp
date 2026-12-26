@@ -1644,6 +1644,21 @@ describe('read retry on a network blip', () => {
     expect(textOf(await p)).toContain('GET /about timed out (tried twice)');
   });
 
+  it('starts nothing beside an attempt that is waiting because VSPC said to slow down', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fn = vi.fn(async () => (n++ === 0
+      ? later(19_000, () => json({ errors: [{ code: 429, retryAfter: 10 }] }, 429))
+      : json({ data: { serverVersion: 'after the wait' } })));
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(28_999);
+    expect(fn).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(textOf(await p)).toContain('after the wait');
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
   it('skips a rate-limit wait that would run past the read budget', async () => {
     vi.useFakeTimers();
     let n = 0;

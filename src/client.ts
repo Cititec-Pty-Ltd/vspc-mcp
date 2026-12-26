@@ -231,17 +231,19 @@ interface Answer {
  * A read with at most two attempts, all within `deadline`. An attempt that loses its connection is sent
  * once more. One that is only slow is NOT given up: after READ_SECOND_ATTEMPT_AFTER_MS a second one starts
  * beside it and the first answer wins. A console that has been idle can need longer than that for its first
- * answer, and dropping the request then would only start the same wait again.
+ * answer, and dropping the request then would only start the same wait again. No second attempt starts
+ * beside one that VSPC has told to slow down.
  */
 async function readWithSecondAttempt(
-  send: (cancel: AbortSignal) => Promise<Answer>,
+  send: (cancel: AbortSignal, onWait: () => void) => Promise<Answer>,
   deadline: number,
   tries: { count: number },
   onSecond: (reason?: unknown) => void
 ): Promise<Answer> {
   const cancel = new AbortController();
+  let toldToWait = false;
   type Outcome = { answer: Answer } | { error: unknown };
-  const start = (): Promise<Outcome> => send(cancel.signal).then((answer) => ({ answer }), (error: unknown) => ({ error }));
+  const start = (): Promise<Outcome> => send(cancel.signal, () => { toldToWait = true; }).then((answer) => ({ answer }), (error: unknown) => ({ error }));
   const unwrap = (o: Outcome): Answer => {
     if ('answer' in o) return o.answer;
     throw o.error;
@@ -262,6 +264,8 @@ async function readWithSecondAttempt(
       tries.count = 2;
       return unwrap(await start());
     }
+    // The console asked for a pause: the first attempt is honouring it, so nothing is sent beside it.
+    if (toldToWait) return unwrap(await first);
     onSecond();
     tries.count = 2;
     const second = start();
@@ -293,7 +297,7 @@ export async function request<T = unknown>(
   const requestId = readOnly ? undefined : (options.requestId ?? randomUUID());
   // Every attempt, rate-limit retry and body read of one read shares this deadline.
   const deadline = retryTransient ? Date.now() + READ_BUDGET_MS : undefined;
-  const send = async (cancel?: AbortSignal): Promise<Answer> => {
+  const send = async (cancel?: AbortSignal, onWait?: () => void): Promise<Answer> => {
     const signal = () => {
       const timeout = AbortSignal.timeout(deadline === undefined ? (options.timeoutMs ?? DEFAULT_TIMEOUT_MS) : Math.max(1, deadline - Date.now()));
       return cancel ? AbortSignal.any([timeout, cancel]) : timeout;
@@ -311,7 +315,7 @@ export async function request<T = unknown>(
       // Never follow a redirect: the key would be sent again to wherever it points.
       redirect: 'error',
       signal: signal(),
-    }), deadline);
+    }), deadline, onWait);
     if (isRedirect(result.res.status)) {
       await result.res.body?.cancel().catch(() => undefined);
       throw new VspcApiError(`VSPC ${label} was redirected (HTTP ${result.res.status}).${REDIRECT_HINT}`, result.res.status);
