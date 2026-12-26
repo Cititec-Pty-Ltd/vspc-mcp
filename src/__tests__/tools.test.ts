@@ -6,7 +6,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ALL_SPECS, ALL_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, dispatchToolCall, enabledTools, writesEnabled } from '../tools/index.js';
 import { MAX_RESPONSE_CHARS, markersEnabled, wrapUntrusted } from '../tools/shared.js';
 import { SERVER_INSTRUCTIONS, createServer } from '../server.js';
-import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId, request, READ_ATTEMPT_TIMEOUT_MS, READ_RETRY_PAUSE_MS, READ_BUDGET_MS } from '../client.js';
+import { parseVspcUrl, runWithConfig, setFetchForTests, scrub, buildUrl, getConfig, canonicalJson, writeRequestId, request, READ_SECOND_ATTEMPT_AFTER_MS, READ_RETRY_PAUSE_MS, READ_BUDGET_MS } from '../client.js';
 import { baseJobName, groupFailures } from '../tools/jobs.js';
 import { MAX_AGENT_LOOKUPS, MAX_NAME_MATCHES, NAME_CACHE_TTL_MS, SLOW_CACHE_TTL_MS, clearNameCacheForTests, nameOrUid } from '../tools/lookups.js';
 import type { FailedJob } from '../tools/jobs.js';
@@ -1561,13 +1561,13 @@ describe('read retry on a network blip', () => {
     expect(refused).toHaveBeenCalledTimes(1);
   });
 
-  it('never retries a write, and gives reads a shorter timeout per attempt', async () => {
+  it('never retries a write, and starts a second read attempt inside the read budget', async () => {
     const fn = vi.fn(async () => { throw timeout(); });
     setFetchForTests(fn);
     await expect(runWithConfig(config, () => request(config, 'POST', '/alarms/x/acknowledge'))).rejects.toThrow(/timed out$/);
     expect(fn).toHaveBeenCalledTimes(1);
     expect(READ_BUDGET_MS).toBeLessThan(60_000);
-    expect(READ_ATTEMPT_TIMEOUT_MS).toBeLessThan(READ_BUDGET_MS);
+    expect(READ_SECOND_ATTEMPT_AFTER_MS).toBeLessThan(READ_BUDGET_MS);
   });
 
   it('retries a read whose body stalls after the headers arrive', async () => {
@@ -1586,17 +1586,75 @@ describe('read retry on a network blip', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
+  const later = <R>(ms: number, value: () => R) => new Promise<R>((resolve, reject) => setTimeout(() => {
+    try { resolve(value()); } catch (e) { reject(e); }
+  }, ms));
+
+  it('keeps a slow read running: an answer after the second attempt started is still used', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const signals: AbortSignal[] = [];
+    const fn = vi.fn(async (_url: string, init: RequestInit) => {
+      signals.push(init.signal as AbortSignal);
+      return n++ === 0 ? later(30_000, () => json({ data: { serverVersion: 'first' } })) : later(60_000, () => json({ data: { serverVersion: 'second' } }));
+    });
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_SECOND_ATTEMPT_AFTER_MS);
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(signals[0].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(textOf(await p)).toContain('first');
+    expect(signals[1].aborted).toBe(true);
+  });
+
+  it('uses the second attempt when the first never answers', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fn = vi.fn(async () => (n++ === 0 ? later(45_000, () => { throw timeout(); }) : later(2_000, () => json({ data: { serverVersion: 'second' } }))));
+    setFetchForTests(fn);
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(READ_SECOND_ATTEMPT_AFTER_MS + 2_000);
+    expect(textOf(await p)).toContain('second');
+  });
+
+  it('waits for the slow first attempt when the second is dropped or told to slow down', async () => {
+    vi.useFakeTimers();
+    for (const second of [() => { throw timeout(); }, () => json({ errors: [{ code: 429, retryAfter: 60 }] }, 429)]) {
+      let n = 0;
+      setFetchForTests(vi.fn(async () => (n++ === 0 ? later(30_000, () => json({ data: { serverVersion: 'first' } })) : later(1_000, second))));
+      const p = call('vspc_about');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(textOf(await p)).toContain('first');
+    }
+  });
+
+  it('starts no second attempt for a quick answer, and says so when both stay silent', async () => {
+    vi.useFakeTimers();
+    const quick = vi.fn(async () => later(19_000, () => json({ data: { serverVersion: '9.1' } })));
+    setFetchForTests(quick);
+    const ok = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await ok).isError).toBeUndefined();
+    expect(quick).toHaveBeenCalledTimes(1);
+    let n = 0;
+    setFetchForTests(vi.fn(async () => later(n++ === 0 ? 45_000 : 25_000, () => { throw timeout(); })));
+    const p = call('vspc_about');
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(textOf(await p)).toContain('GET /about timed out (tried twice)');
+  });
+
   it('skips a rate-limit wait that would run past the read budget', async () => {
     vi.useFakeTimers();
     let n = 0;
     const fn = vi.fn(async () => {
-      if (n++ === 0) { await new Promise((r) => setTimeout(r, READ_ATTEMPT_TIMEOUT_MS)); throw timeout(); }
+      if (n++ === 0) { await new Promise((r) => setTimeout(r, READ_SECOND_ATTEMPT_AFTER_MS)); throw timeout(); }
       await new Promise((r) => setTimeout(r, 19_000));
       return json({ errors: [{ type: 'transport', code: 429, retryAfter: 10 }] }, 429);
     });
     setFetchForTests(fn);
     const p = call('vspc_about');
-    await vi.advanceTimersByTimeAsync(READ_ATTEMPT_TIMEOUT_MS + READ_RETRY_PAUSE_MS + 19_000);
+    await vi.advanceTimersByTimeAsync(READ_SECOND_ATTEMPT_AFTER_MS + READ_RETRY_PAUSE_MS + 19_000);
     const r = await p;
     expect(textOf(r)).toMatch(/rate-limited/);
     expect(fn).toHaveBeenCalledTimes(2);

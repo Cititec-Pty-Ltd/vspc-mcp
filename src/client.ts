@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { logger } from './utils/logger.js';
 import { fetchWithRateLimitRetry, sleep, routeTemplate } from './rate-limit.js';
-import type { FetchFn } from './rate-limit.js';
+import type { FetchFn, FetchResult } from './rate-limit.js';
 import { VspcApiError, VspcAuthError, VspcRateLimitError } from './types.js';
 import type { FilterExpression, SortExpression, VspcConfig, VspcEnvelope } from './types.js';
 
@@ -13,12 +13,9 @@ const MAX_RESPONSE_CHARS = 25_000_000;
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
 /** Time allowed for one attempt of a write, or of a request given its own timeoutMs. */
 const DEFAULT_TIMEOUT_MS = 30_000;
-/**
- * Time allowed for each of the (at most two) attempts of a read. Two attempts plus the pause
- * between them stay under 45 s, inside the MCP host's 60 s deadline for a tool call.
- */
-export const READ_ATTEMPT_TIMEOUT_MS = 20_000;
-/** Pause before the second attempt of a read that timed out or lost its connection. */
+/** How long a read may stay unanswered before a second attempt starts beside it (the first keeps running). */
+export const READ_SECOND_ATTEMPT_AFTER_MS = 20_000;
+/** Pause before the second attempt of a read that lost its connection. */
 export const READ_RETRY_PAUSE_MS = 1_000;
 /** One read's whole budget, across both attempts and any rate-limit wait: under the host's 60 s deadline. */
 export const READ_BUDGET_MS = 45_000;
@@ -224,6 +221,63 @@ async function readBody(result: { res: Response; body?: string }, label: string)
   return text;
 }
 
+/** One finished attempt: the response and its body. */
+interface Answer {
+  result: FetchResult;
+  text: string;
+}
+
+/**
+ * A read with at most two attempts, all within `deadline`. An attempt that loses its connection is sent
+ * once more. One that is only slow is NOT given up: after READ_SECOND_ATTEMPT_AFTER_MS a second one starts
+ * beside it and the first answer wins. A console that has been idle can need longer than that for its first
+ * answer, and dropping the request then would only start the same wait again.
+ */
+async function readWithSecondAttempt(
+  send: (cancel: AbortSignal) => Promise<Answer>,
+  deadline: number,
+  tries: { count: number },
+  onSecond: (reason?: unknown) => void
+): Promise<Answer> {
+  const cancel = new AbortController();
+  type Outcome = { answer: Answer } | { error: unknown };
+  const start = (): Promise<Outcome> => send(cancel.signal).then((answer) => ({ answer }), (error: unknown) => ({ error }));
+  const unwrap = (o: Outcome): Answer => {
+    if ('answer' in o) return o.answer;
+    throw o.error;
+  };
+  // Worth waiting for the other attempt: it lost its connection or timed out, or the console only said "slow down".
+  const inconclusive = (o: Outcome): boolean => ('answer' in o ? [429, 503].includes(o.answer.result.res.status) : isTransient(o.error));
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const first = start();
+    const slow = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), READ_SECOND_ATTEMPT_AFTER_MS); });
+    const early = await Promise.race([first, slow]);
+    if (early) {
+      if ('answer' in early || !isTransient(early.error)) return unwrap(early);
+      if (deadline - Date.now() - READ_RETRY_PAUSE_MS < 5_000) return unwrap(early);
+      onSecond(early.error);
+      await sleep(READ_RETRY_PAUSE_MS);
+      tries.count = 2;
+      return unwrap(await start());
+    }
+    onSecond();
+    tries.count = 2;
+    const second = start();
+    const winner = await Promise.race([first, second]);
+    if (!inconclusive(winner)) return unwrap(winner);
+    const [a, b] = await Promise.all([first, second]);
+    const other = a === winner ? b : a;
+    // A real answer beats an error, whichever attempt it came from.
+    return unwrap('answer' in other ? other : winner);
+  } finally {
+    clearTimeout(timer);
+    // Stops the attempt that lost; its outcome is already handled above.
+    cancel.abort();
+  }
+}
+
 export async function request<T = unknown>(
   config: VspcConfig,
   method: 'GET' | 'POST' | 'PATCH',
@@ -231,9 +285,7 @@ export async function request<T = unknown>(
   query: Query = {},
   options: RequestOptions = {}
 ): Promise<VspcEnvelope<T>> {
-  // A read without its own timeout gets two shorter attempts, so a brief network drop does not fail the call.
   const retryTransient = method === 'GET' && options.timeoutMs === undefined;
-  const timeoutMs = options.timeoutMs ?? (retryTransient ? READ_ATTEMPT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   const url = buildUrl(config.origin, path, query);
   const label = `${method} ${path}`;
   const readOnly = method === 'GET';
@@ -241,45 +293,48 @@ export async function request<T = unknown>(
   const requestId = readOnly ? undefined : (options.requestId ?? randomUUID());
   // Every attempt, rate-limit retry and body read of one read shares this deadline.
   const deadline = retryTransient ? Date.now() + READ_BUDGET_MS : undefined;
-  const attemptTimeout = () => (deadline === undefined ? timeoutMs : Math.max(1, Math.min(timeoutMs, deadline - Date.now())));
-  let result;
-  let text: string;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      result = await fetchWithRateLimitRetry(fetchFor(config), url, label, readOnly, () => ({
-        method,
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          Accept: 'application/json',
-          'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
-          ...(requestId ? { 'X-Request-id': requestId } : {}),
-          ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-        // Never follow a redirect: the key would be sent again to wherever it points.
-        redirect: 'error',
-        signal: AbortSignal.timeout(attemptTimeout()),
-      }), deadline);
-      // The body is read inside the attempt, so a connection that stalls after the headers is retried too.
-      if (isRedirect(result.res.status)) {
-        await result.res.body?.cancel().catch(() => undefined);
-        throw new VspcApiError(`VSPC ${label} was redirected (HTTP ${result.res.status}).${REDIRECT_HINT}`, result.res.status);
-      }
-      text = await readBody(result, label);
-      break;
-    } catch (err) {
-      if (err instanceof VspcApiError) throw err;
-      if (isRedirectError(err)) throw new VspcApiError(`VSPC ${label} was redirected.${REDIRECT_HINT}`);
-      const budgetLeft = deadline === undefined ? 0 : deadline - Date.now() - READ_RETRY_PAUSE_MS;
-      if (retryTransient && attempt === 1 && isTransient(err) && budgetLeft >= 5_000) {
-        logger.warn('VSPC read failed on the network; trying once more', { request: routeTemplate(label), reason: describeNetworkError(err, config) });
-        await sleep(READ_RETRY_PAUSE_MS);
-        continue;
-      }
-      const tries = retryTransient && attempt === 2 ? ' (tried twice)' : '';
-      throw new VspcApiError(`VSPC ${label} ${describeNetworkError(err, config)}${tries}`);
+  const send = async (cancel?: AbortSignal): Promise<Answer> => {
+    const signal = () => {
+      const timeout = AbortSignal.timeout(deadline === undefined ? (options.timeoutMs ?? DEFAULT_TIMEOUT_MS) : Math.max(1, deadline - Date.now()));
+      return cancel ? AbortSignal.any([timeout, cancel]) : timeout;
+    };
+    const result = await fetchWithRateLimitRetry(fetchFor(config), url, label, readOnly, () => ({
+      method,
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        Accept: 'application/json',
+        'X-Client-Version': options.apiVersion ?? VSPC_API_VERSION,
+        ...(requestId ? { 'X-Request-id': requestId } : {}),
+        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      // Never follow a redirect: the key would be sent again to wherever it points.
+      redirect: 'error',
+      signal: signal(),
+    }), deadline);
+    if (isRedirect(result.res.status)) {
+      await result.res.body?.cancel().catch(() => undefined);
+      throw new VspcApiError(`VSPC ${label} was redirected (HTTP ${result.res.status}).${REDIRECT_HINT}`, result.res.status);
     }
+    // The body is read inside the attempt, so a connection that stalls after the headers is covered too.
+    return { result, text: await readBody(result, label) };
+  };
+  const tries = { count: 1 };
+  let answer: Answer;
+  try {
+    answer = deadline === undefined
+      ? await send()
+      : await readWithSecondAttempt(send, deadline, tries, (reason) =>
+          logger.warn('VSPC read is slow or failed on the network; trying once more', {
+            request: routeTemplate(label),
+            reason: reason === undefined ? 'no answer yet' : describeNetworkError(reason, config),
+          }));
+  } catch (err) {
+    if (err instanceof VspcApiError) throw err;
+    if (isRedirectError(err)) throw new VspcApiError(`VSPC ${label} was redirected.${REDIRECT_HINT}`);
+    throw new VspcApiError(`VSPC ${label} ${describeNetworkError(err, config)}${tries.count === 2 ? ' (tried twice)' : ''}`);
   }
+  const { result, text } = answer;
   const { res } = result;
 
   if (res.status === 429 || (res.status === 503 && result.retryAfterMs !== undefined)) {
