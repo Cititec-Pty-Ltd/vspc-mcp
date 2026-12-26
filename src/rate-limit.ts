@@ -108,6 +108,7 @@ async function inspect(res: Response): Promise<FetchResult> {
  * attempt so each one gets a fresh timeout signal. `replaySafe` is true only
  * for GET. A 503 counts as throttling only when it says how long to wait.
  * `deadline` (epoch ms), when given, skips a retry whose wait would run past it.
+ * `onWait` is called when the wait VSPC asked for starts.
  */
 export async function fetchWithRateLimitRetry(
   fetchFn: FetchFn,
@@ -115,7 +116,8 @@ export async function fetchWithRateLimitRetry(
   label: string,
   replaySafe: boolean,
   makeInit: () => RequestInit,
-  deadline?: number
+  deadline?: number,
+  onWait?: () => void
 ): Promise<FetchResult> {
   let result = await inspect(await fetchFn(url, makeInit()));
   for (let attempt = 0; ; attempt++) {
@@ -126,6 +128,7 @@ export async function fetchWithRateLimitRetry(
     if (delay === undefined) return result;
     if (deadline !== undefined && Date.now() + delay >= deadline) return result;
     logger.warn('VSPC asked us to slow down; retrying', { status: res.status, request: routeTemplate(label), delayMs: delay });
+    onWait?.();
     await sleep(delay);
     result = await inspect(await fetchFn(url, makeInit()));
   }
