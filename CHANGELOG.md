@@ -8,6 +8,10 @@ cut.
 
 ## Unreleased
 
+### Fixed
+
+- Rate-limit retry: the "asked us to slow down" log line shows the call without record IDs.
+
 - **Stays on HTTP/1.1 with undici 8.** undici 8 uses HTTP/2 when the server offers
   it, which can fail a request sent as the console closes an idle connection.
 - **Tool results are labelled as untrusted data.** Every successful result is
