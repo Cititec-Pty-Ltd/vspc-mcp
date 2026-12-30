@@ -10,14 +10,14 @@ import { InputError, hoursAgo, oneLine, pick, timeOf } from './shared.js';
 
 // --- Shared parameters ------------------------------------------------------------------------
 
-const COMPANY: ParamSpec = {
+export const COMPANY: ParamSpec = {
   type: 'string',
   maxLength: 200,
   description: 'Company (client) as its VSPC UID or its name (exact, or a unique part of it). Leave out for every company.',
 };
-const LIMIT: ParamSpec = { type: 'int', min: 1, max: 500, default: 100, description: 'Page size (VSPC maximum 500).' };
-const OFFSET: ParamSpec = { type: 'int', min: 0, max: 1_000_000, default: 0, description: 'Items to skip (for the next page).' };
-const NAME: ParamSpec = { type: 'string', maxLength: 200, description: 'Only items whose name contains this text (case-insensitive).' };
+export const LIMIT: ParamSpec = { type: 'int', min: 1, max: 500, default: 100, description: 'Page size (VSPC maximum 500).' };
+export const OFFSET: ParamSpec = { type: 'int', min: 0, max: 1_000_000, default: 0, description: 'Items to skip (for the next page).' };
+export const NAME: ParamSpec = { type: 'string', maxLength: 200, description: 'Only items whose name contains this text (case-insensitive).' };
 
 const JOB_STATUSES = [
   'Unknown', 'None', 'Idle', 'Success', 'Warning', 'Failed', 'Running', 'Starting', 'Stopping', 'Enabling', 'Disabling',
@@ -32,11 +32,11 @@ function nameFilter(value: unknown): FilterExpression[] {
   return typeof value === 'string' ? [{ property: 'name', operation: 'contains', collation: 'ignorecase', value }] : [];
 }
 
-async function companyOf(api: Api, args: Record<string, unknown>): Promise<{ uid: string; name?: string } | undefined> {
+export async function companyOf(api: Api, args: Record<string, unknown>): Promise<{ uid: string; name?: string } | undefined> {
   return typeof args.company === 'string' ? resolveCompany(api, args.company) : undefined;
 }
 
-function paging(p: { total: number; count: number; offset: number }) {
+export function paging(p: { total: number; count: number; offset: number }) {
   const next = p.offset + p.count;
   return { total: p.total, count: p.count, offset: p.offset, ...(next < p.total ? { nextOffset: next } : {}) };
 }
@@ -82,14 +82,14 @@ function lookupErrorsOf(r: FailedJobsResult, log?: LookupLog): Record<string, un
 /** X-Client-Version for the endpoints added in REST API 3.7 (VSPC 9.3): VDC Vault, VDC usage, labels. */
 const API_3_7 = '3.7';
 
-/** A 3.7 endpoint refused by an older console (400/404) gets a hint saying why. */
-async function needs37<T>(p: Promise<T>): Promise<T> {
+/** An endpoint added in a later REST API, refused by an older console (400/404), gets a hint saying why. */
+export async function needsApi<T>(p: Promise<T>, apiVersion: string, vspcVersion: string): Promise<T> {
   try {
     return await p;
   } catch (err) {
     if (err instanceof VspcApiError && (err.httpStatus === 400 || err.httpStatus === 404)) {
       throw new VspcApiError(
-        `${err.message}. This tool needs VSPC REST API 3.7 (VSPC 9.3 or later); check the console version with vspc_about.`,
+        `${err.message}. This tool needs VSPC REST API ${apiVersion} (VSPC ${vspcVersion} or later); check the console version with vspc_about.`,
         err.httpStatus,
         err.vspcCode
       );
@@ -97,6 +97,8 @@ async function needs37<T>(p: Promise<T>): Promise<T> {
     throw err;
   }
 }
+
+const needs37 = <T>(p: Promise<T>) => needsApi(p, API_3_7, '9.3');
 
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 function monthArg(value: unknown, name: string): string | undefined {
@@ -106,7 +108,7 @@ function monthArg(value: unknown, name: string): string | undefined {
 }
 
 const GIB = 1024 ** 3;
-const gib = (bytes: unknown) => (typeof bytes === 'number' ? Math.round((bytes / GIB) * 10) / 10 : undefined);
+export const gib = (bytes: unknown) => (typeof bytes === 'number' ? Math.round((bytes / GIB) * 10) / 10 : undefined);
 
 /** Rows in vspc_failed_jobs_summary (Failed rows sort first; byCompany always counts every row). */
 const MAX_SUMMARY_ROWS = 120;

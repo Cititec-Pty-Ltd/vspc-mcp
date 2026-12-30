@@ -1,4 +1,5 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { ESTATE_READ_SPECS } from './estate.js';
 import { READ_SPECS } from './read.js';
 import { WRITE_SPECS } from './write.js';
 import { buildTool, runSpec } from './spec.js';
@@ -7,7 +8,7 @@ import type { CallToolResult } from './types.js';
 import { errorResult } from './shared.js';
 import { logger } from '../utils/logger.js';
 
-export const ALL_SPECS: ToolSpec[] = [...READ_SPECS, ...WRITE_SPECS];
+export const ALL_SPECS: ToolSpec[] = [...READ_SPECS, ...ESTATE_READ_SPECS, ...WRITE_SPECS];
 
 /** Every tool this server has. What a client is shown is enabledTools(). */
 export const ALL_TOOLS: Tool[] = ALL_SPECS.map(buildTool);

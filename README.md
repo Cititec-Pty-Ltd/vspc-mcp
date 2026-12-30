@@ -10,7 +10,7 @@ It uses the same framework as Cititec's other MCP servers: TypeScript, `@modelco
 
 - **VSPC 9.1 = REST API 3.6.1**, at `https://<console>:1280/api/v3`. Paths, filters and fields were taken from Veeam's OpenAPI document for 3.6.1 (the one the console serves on its Swagger page).
 - **Authentication:** a **Simple REST API key**, sent as `Authorization: Bearer <key>` on every request. No token exchange, and the key does not expire; it works until its user is disabled or deleted. Create it in VSPC under **Configuration > Access Management > REST API Keys** (scope `rest`). Tick read-only unless the write tools are wanted: a read-only key allows GET only.
-- **API contract:** every request sends `X-Client-Version: 3.6.1`, so a newer console answers in the 9.1 contract the tools were written for. The exceptions are the three tools for endpoints added in **REST API 3.7 (VSPC 9.3)**: `vspc_list_vdc_vaults`, `vspc_get_vdc_usage` and `vspc_list_labels` send `X-Client-Version: 3.7`. On an older console they fail with a note that they need 9.3.
+- **API contract:** every request sends `X-Client-Version: 3.6.1`, so a newer console answers in the 9.1 contract the tools were written for. The exceptions are the three tools for endpoints added in **REST API 3.7 (VSPC 9.3)**: `vspc_list_vdc_vaults`, `vspc_get_vdc_usage` and `vspc_list_labels` send `X-Client-Version: 3.7`. On an older console they fail with a note that they need 9.3. In the same way, `vspc_list_malware_events`, `vspc_list_surebackup_jobs` and `vspc_list_instant_recovery_sessions` send `3.8` and need **VSPC 9.4**.
 - **Collections** are paged with `limit` (max 500) and `offset`. `meta.pagingInfo` gives `total`, `count` and `offset`. Every list tool returns `total`, `count`, `offset` and `nextOffset` when there is more.
 - **Filters** are JSON in the query string (`filter=[{"property":"status","operation":"equals","value":"Failed"}]`). Tools build them from typed parameters. No tool takes a free-form path, filter or property name.
 - **No session history.** VSPC v3 has no job-session endpoint. Each job carries its **latest** session: result, start, end and failure message. "Failed in the last N hours" therefore means "the latest session failed and ended in the last N hours". A job that failed and then succeeded on retry is not a failure any more. `vspc_failed_jobs_summary` adds VSPC's own session counts for the window (the job-session heatmap), which do include every session.
@@ -28,7 +28,7 @@ It uses the same framework as Cititec's other MCP servers: TypeScript, `@modelco
 
 ## Tools
 
-21 tools: 16 read tools and 5 write tools.
+29 tools: 24 read tools and 5 write tools.
 
 Read tools only send GET requests. Results are trimmed to the useful fields. Company and server UIDs are turned into names, and each response is capped at 60,000 characters. `company` accepts a company's UID or its name (an exact or unique partial match). A job belongs to one company: the company it is assigned to (`mappedOrganizationUid`), or the backup server's owner (`organizationUid`) when it is not assigned. A job on a hosted server shows under, and is filtered by, that one company. It is not listed for the provider that owns the server. A company name is resolved after reading every match (up to 1,000), so an exact match always wins. The organisation and backup server name lists are cached for 5 minutes per console and key. Lists that rarely change (alarm templates, Pulse tenants, VDC Vault tenants) are cached for an hour, so a new or renamed one can take up to an hour to show. A failed or partly read lookup is never cached. Secrets in VSPC responses, such as a company's owner credentials, are never returned.
 
@@ -49,6 +49,14 @@ Read tools only send GET requests. Results are trimmed to the useful fields. Com
 | `vspc_list_vdc_vaults` | `GET /vdcVault/storageVaults` with `GET /vdcVault/tenants`: Veeam Data Cloud Vault storage vaults, the company each tenant is mapped to, quota, consumed space and percent used (VSPC 9.3) |
 | `vspc_get_vdc_usage` | `GET /pulse/monthlyUsages` (a preview endpoint) with `GET /pulse/tenants`: VDC usage per month and Pulse tenant, points per product and in total; `from`/`to` as `yyyy-MM` (VSPC 9.3) |
 | `vspc_list_labels` | `GET /labels`: label key, description, scope (repositories, agents) and how many objects carry it (VSPC 9.3) |
+| `vspc_list_repositories` | `GET /infrastructure/backupServers/repositories` with its `BackupRepositoryInfo`: capacity, free space, immutability; least free first |
+| `vspc_list_stale_backups` | `GET /protectedWorkloads/virtualMachines`, `/computersManagedByConsole` and `/computersManagedByBackupServer`: machines with no restore point in the last N days |
+| `vspc_list_server_licenses` | `GET /licensing/backupServers` and `/licensing/vb365Servers`: license and support expiry with days left |
+| `vspc_list_management_agents` | `GET /infrastructure/managementAgents`: connection status, last heartbeat, version |
+| `vspc_list_m365_objects` | `GET /protectedWorkloads/vb365ProtectedObjects`, with the company each Microsoft organization is mapped to from `GET /infrastructure/vb365Servers/organizations` |
+| `vspc_list_malware_events` | `GET /protectedWorkloads/malwareEvents` (a preview endpoint, VSPC 9.4) |
+| `vspc_list_surebackup_jobs` | `GET /infrastructure/backupServers/jobs/sureBackupJobs` with each job (VSPC 9.4) |
+| `vspc_list_instant_recovery_sessions` | `GET /infrastructure/backupServers/instantRecoverySessions` (VSPC 9.4) |
 
 Job sources in the failure tools:
 

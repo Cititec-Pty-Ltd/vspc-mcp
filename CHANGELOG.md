@@ -8,6 +8,15 @@ cut.
 
 ## Unreleased
 
+### Added
+
+- **Eight read tools.** On any console: `vspc_list_repositories` (free space and
+  immutability), `vspc_list_stale_backups` (machines with no recent restore
+  point), `vspc_list_server_licenses` (expiry), `vspc_list_management_agents`
+  (machines that stopped reporting in) and `vspc_list_m365_objects`. On VSPC 9.4
+  (REST API 3.8): `vspc_list_malware_events`, `vspc_list_surebackup_jobs` and
+  `vspc_list_instant_recovery_sessions`. None of them changes anything.
+
 ### Fixed
 
 - Rate-limit retry: the "asked us to slow down" log line shows the call without record IDs.
