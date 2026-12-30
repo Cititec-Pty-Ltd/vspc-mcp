@@ -119,6 +119,9 @@ describe('vspc_list_stale_backups', () => {
     expect(out.machines[2].newerCopy).toBeUndefined();
     expect(out.byCompany).toEqual([{ company: 'Client Two', count: 3 }]);
     expect(out.note).toContain('1 of these');
+    // A computer of the same name is another machine: its backup does not cover the VM.
+    serve({ ...routes, [VMS]: page([vm('SRV', 90)]), [COMPUTERS]: page([vm('SRV', 1)]) });
+    expect(dataOf(await call('vspc_list_stale_backups', { name: 'SRV' })).machines[0].newerCopy).toBeUndefined();
   });
   it('sends the company to VSPC', async () => {
     const vspc = serve(routes);

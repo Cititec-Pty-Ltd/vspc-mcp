@@ -189,9 +189,9 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
       const rows: { row: Row; at: number; company: string; newer?: number }[] = [];
       // Latest restore point per machine name, company and backup server: a moved or re-added VM gets a new ID.
       const newest = new Map<string, number>();
-      const machineKey = (w: Row) => `${lower(w.organizationUid)}|${lower(w.backupServerUid)}|${lower(w.name)}`;
+      const machineKey = (kind: string, w: Row) => `${kind}|${lower(w.organizationUid)}|${lower(w.backupServerUid)}|${lower(w.name)}`;
       for (const x of results) {
-        for (const w of ('r' in x && x.r?.items) || []) newest.set(machineKey(w), Math.max(newest.get(machineKey(w)) ?? 0, backupTime(w.latestRestorePointDate) ?? 0));
+        for (const w of ('r' in x && x.r?.items) || []) newest.set(machineKey(x.s.kind, w), Math.max(newest.get(machineKey(x.s.kind, w)) ?? 0, backupTime(w.latestRestorePointDate) ?? 0));
       }
       for (const x of results) {
         if (!('r' in x) || !x.r) {
@@ -205,7 +205,7 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
           const at = backupTime(w.latestRestorePointDate);
           if ((at !== undefined && at >= before) || !contains(w.name, args.name)) continue;
           const owner = nameOrUid(orgs, w.organizationUid) ?? '(unknown)';
-          const latest = newest.get(machineKey(w)) ?? 0;
+          const latest = newest.get(machineKey(x.s.kind, w)) ?? 0;
           const newer = w.name && latest >= before ? latest : undefined;
           rows.push({
             newer,
