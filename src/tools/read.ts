@@ -87,7 +87,8 @@ export async function needsApi<T>(p: Promise<T>, apiVersion: string, vspcVersion
   try {
     return await p;
   } catch (err) {
-    if (err instanceof VspcApiError && (err.httpStatus === 400 || err.httpStatus === 404)) {
+    // An older console may also answer an unknown path with its web page instead of an error.
+    if (err instanceof VspcApiError && (err.httpStatus === 400 || err.httpStatus === 404 || err.message.includes('the response is not JSON'))) {
       throw new VspcApiError(
         `${err.message}. This tool needs VSPC REST API ${apiVersion} (VSPC ${vspcVersion} or later); check the console version with vspc_about.`,
         err.httpStatus,

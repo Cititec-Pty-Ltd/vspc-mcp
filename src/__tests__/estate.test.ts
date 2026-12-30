@@ -110,6 +110,19 @@ describe('vspc_list_stale_backups', () => {
     serve({ ...routes, [VMS]: refused });
     expect((await call('vspc_list_stale_backups', { kinds: ['vm'] })).isError).toBe(true);
   });
+  it('lists an old copy of a machine that is still backed up last, and does not count it', async () => {
+    const vm = (name: string, days: number, server = S1) => ({ name, organizationUid: C2, backupServerUid: server, latestRestorePointDate: ago(days) });
+    serve({ ...routes, [VMS]: page([vm('DC01', 90), vm('dc01', 1), vm('RED', 80), vm('RED', 70), vm('APP', 60), vm('APP', 1, S2)]) });
+    const out = dataOf(await call('vspc_list_stale_backups', { kinds: ['vm'] }));
+    expect(out.machines.map((m: { name: string }) => m.name)).toEqual(['RED', 'RED', 'APP', 'DC01']);
+    expect(out.machines[3].newerCopy).toBe(ago(1));
+    expect(out.machines[2].newerCopy).toBeUndefined();
+    expect(out.byCompany).toEqual([{ company: 'Client Two', count: 3 }]);
+    expect(out.note).toContain('1 of these');
+    // A computer of the same name is another machine: its backup does not cover the VM.
+    serve({ ...routes, [VMS]: page([vm('SRV', 90)]), [COMPUTERS]: page([vm('SRV', 1)]) });
+    expect(dataOf(await call('vspc_list_stale_backups', { name: 'SRV' })).machines[0].newerCopy).toBeUndefined();
+  });
   it('sends the company to VSPC', async () => {
     const vspc = serve(routes);
     await call('vspc_list_stale_backups', { company: C2, kinds: ['vm'] });
@@ -169,7 +182,8 @@ describe('vspc_list_m365_objects', () => {
   it('uses the mapped company, not the owner of a shared server', async () => {
     const vspc = serve({ [PATH]: objects, [MAP]: map });
     const out = dataOf(await call('vspc_list_m365_objects', { oldest_first: true, type: 'user' }));
-    expect(out.objects.map((o: { company: string }) => o.company)).toEqual(['Client Two', 'Provider']);
+    expect(out.objects.map((o: { company?: string }) => o.company)).toEqual(['Client Two', undefined]);
+    expect(out.objects[1]).toMatchObject({ mappedToCompany: false, serverOwner: 'Provider' });
     const q = vspc.calls.find((c) => c.path === PATH)!.url.searchParams;
     expect([q.get('orderBy'), q.get('objectTypeFilter')]).toEqual(['latestRestorePointDate', 'User']);
     expect(dataOf(await call('vspc_list_m365_objects', { company: C2 })).objects.map((o: { name: string }) => o.name)).toEqual(['Alex']);
@@ -230,5 +244,7 @@ describe('VSPC 9.4 reads', () => {
     const r = await call(tool);
     expect(r.isError).toBe(true);
     expect(textOf(r)).toContain('needs VSPC REST API 3.8 (VSPC 9.4 or later)');
+    serve({ [path]: () => new Response('<html></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }) });
+    expect(textOf(await call(tool))).toContain('needs VSPC REST API 3.8 (VSPC 9.4 or later)');
   });
 });
