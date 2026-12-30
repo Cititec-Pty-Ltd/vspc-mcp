@@ -19,6 +19,10 @@ cut.
 
 ### Fixed
 
+- `vspc_list_stale_backups` lists an old copy of a machine that is still backed up under the same name last, with
+  `newerCopy`, and does not count it. `vspc_list_m365_objects` no longer shows the owner of a shared backup server as
+  the company of a Microsoft organization that is not mapped. A 9.4 tool on an older console that answers with a web
+  page now also says it needs 9.4.
 - Rate-limit retry: the "asked us to slow down" log line shows the call without record IDs.
 
 - **Stays on HTTP/1.1 with undici 8.** undici 8 uses HTTP/2 when the server offers

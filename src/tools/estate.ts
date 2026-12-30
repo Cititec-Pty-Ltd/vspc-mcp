@@ -154,7 +154,7 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
     name: 'vspc_list_stale_backups',
     kind: 'read',
     description:
-      'Protected VMs and computers whose latest restore point is older than `days` (default 3), or that have none, across every client: longest without a backup first, with counts per company. Covers VMs, computers backed up by Veeam Agents that VSPC manages, and computers that a backup server manages. It finds machines whose backups quietly stopped, which failed-job lists do not show; a retired machine stays listed until its backups are deleted. Microsoft 365 is in vspc_list_m365_objects.',
+      'Protected VMs and computers whose latest restore point is older than `days` (default 3), or that have none, across every client: longest without a backup first, with counts per company. Covers VMs, computers backed up by Veeam Agents that VSPC manages, and computers that a backup server manages. It finds machines whose backups quietly stopped, which failed-job lists do not show; a retired machine stays listed until its backups are deleted. An old copy of a machine that has a recent backup under the same name (usual after a VM is moved or re-added) is listed last with newerCopy and left out of byCompany. Microsoft 365 is in vspc_list_m365_objects.',
     params: {
       days: { type: 'int', min: 1, max: 3650, default: 3, description: 'Only machines with no restore point in this many days.' },
       company: COMPANY,
@@ -186,7 +186,13 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
       const sourceErrors: ({ source: string } & ErrorInfo)[] = [];
       const parts: string[] = [];
       const checked: Record<string, number> = {};
-      const rows: { row: Row; at: number; company: string }[] = [];
+      const rows: { row: Row; at: number; company: string; newer?: number }[] = [];
+      // Latest restore point per machine name, company and backup server: a moved or re-added VM gets a new ID.
+      const newest = new Map<string, number>();
+      const machineKey = (w: Row) => `${lower(w.organizationUid)}|${lower(w.backupServerUid)}|${lower(w.name)}`;
+      for (const x of results) {
+        for (const w of ('r' in x && x.r?.items) || []) newest.set(machineKey(w), Math.max(newest.get(machineKey(w)) ?? 0, backupTime(w.latestRestorePointDate) ?? 0));
+      }
       for (const x of results) {
         if (!('r' in x) || !x.r) {
           sourceErrors.push({ source: x.s.source, ...errorInfo(x.err) });
@@ -199,7 +205,10 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
           const at = backupTime(w.latestRestorePointDate);
           if ((at !== undefined && at >= before) || !contains(w.name, args.name)) continue;
           const owner = nameOrUid(orgs, w.organizationUid) ?? '(unknown)';
+          const latest = newest.get(machineKey(w)) ?? 0;
+          const newer = w.name && latest >= before ? latest : undefined;
           rows.push({
+            newer,
             at: at ?? 0,
             company: owner,
             row: {
@@ -210,15 +219,17 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
               latestRestorePoint: at === undefined ? null : w.latestRestorePointDate,
               daysAgo: at === undefined ? null : Math.floor((now - at) / DAY_MS),
               ...pick(w, ['operationMode', 'guestOs', 'restorePoints']),
+              ...(newer === undefined ? {} : { newerCopy: new Date(newer).toISOString() }),
             },
           });
         }
       }
       // Every source refused: an error, never an empty list.
       if (sourceErrors.length === sources.length) throw results.find((x) => 'err' in x)!.err;
-      rows.sort((a, b) => a.at - b.at);
+      rows.sort((a, b) => Number(a.newer !== undefined) - Number(b.newer !== undefined) || a.at - b.at);
+      const copies = rows.filter((r) => r.newer !== undefined).length;
       const perCompany = new Map<string, number>();
-      for (const r of rows) perCompany.set(r.company, (perCompany.get(r.company) ?? 0) + 1);
+      for (const r of rows) if (r.newer === undefined) perCompany.set(r.company, (perCompany.get(r.company) ?? 0) + 1);
       const p = pageOf(rows, args);
       return {
         ...(parts.length ? { complete: false, warning: `INCOMPLETE: ${parts.join('; ')}. The counts are a lower bound.`, ...(sourceErrors.length ? { sourceErrors } : {}) } : { complete: true }),
@@ -226,6 +237,7 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
         olderThanDays: args.days,
         checked,
         ...p.info,
+        ...(copies ? { note: `${copies} of these are old copies of a machine that has a recent backup under the same name; they are listed last, with newerCopy.` } : {}),
         byCompany: [...perCompany].map(([name, count]) => ({ company: name, count })).sort((a, b) => b.count - a.count),
         machines: p.rows.map((r) => r.row),
       };
@@ -331,7 +343,7 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
     name: 'vspc_list_m365_objects',
     kind: 'read',
     description:
-      'Microsoft 365 objects with backups in Veeam Backup for Microsoft 365: users (mailbox, OneDrive), groups, teams and SharePoint sites, with the Microsoft organization, company, repository, number of restore points and latest restore point. Use it to check whether one person or site is backed up (`name`), or with `oldest_first` to find objects whose backups stopped. `company` matches the company the Microsoft organization is mapped to in VSPC.',
+      'Microsoft 365 objects with backups in Veeam Backup for Microsoft 365: users (mailbox, OneDrive), groups, teams and SharePoint sites, with the Microsoft organization, company, repository, number of restore points and latest restore point. Use it to check whether one person or site is backed up (`name`), or with `oldest_first` to find objects whose backups stopped. `company` matches the company the Microsoft organization is mapped to in VSPC; one that is not mapped shows mappedToCompany: false and only the owner of the backup server, so go by microsoftOrganization.',
     params: {
       company: COMPANY,
       name: { type: 'string', maxLength: 200, description: 'Only objects whose name contains this text.' },
@@ -352,6 +364,11 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
       const log = new LookupLog();
       const mapping = readAll(api, '/infrastructure/vb365Servers/organizations');
       const mappingOf = (r: { items: Row[] } | undefined) => new Map((r?.items ?? []).map((o) => [lower(o.instanceUid), o]));
+      const companyOfObject = (o: Row) => {
+        const org = mapped.get(lower(o.vb365OrganizationUid));
+        if (org?.mappedOrganizationName) return { company: org.mappedOrganizationName };
+        return { ...(org ? { mappedToCompany: false } : {}), serverOwner: o.organizationName ?? undefined };
+      };
       let mapped: Map<string, Row>;
       let head: Row;
       let items: Row[];
@@ -385,8 +402,8 @@ export const ESTATE_READ_SPECS: ReadSpec[] = [
           name: o.name,
           type: o.protectedDataType,
           microsoftOrganization: o.vb365OrganizationName,
-          // Not mapped: the owner of the backup server. Mapping not read: left out, since on a shared server that would name the wrong company.
-          company: mapped.has(lower(o.vb365OrganizationUid)) ? (mapped.get(lower(o.vb365OrganizationUid))!.mappedOrganizationName ?? o.organizationName ?? undefined) : undefined,
+          // Only the mapped company: on a shared server the object's own organization is the server's owner, not the client.
+          ...companyOfObject(o),
           latestRestorePoint: backupTime(o.latestRestorePointDate) === undefined ? null : o.latestRestorePointDate,
           restorePoints: o.restorePointsCount,
           ...(o.archiveRestorePointsCount ? { archiveRestorePoints: o.archiveRestorePointsCount } : {}),
