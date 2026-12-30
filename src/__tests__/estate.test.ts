@@ -74,6 +74,14 @@ describe('vspc_list_repositories', () => {
     expect((await call('vspc_list_repositories', { company: C2 })).isError).toBe(true);
     expect(dataOf(await call('vspc_list_repositories')).lookupErrors).toBeDefined();
   });
+  it('treats a server list that was cut short as a failed lookup', async () => {
+    const many = Array.from({ length: 500 }, (_, i) => ({ instanceUid: `s${i}`, name: 'x', organizationUid: C1 }));
+    serve({ [PATH]: repos, '/infrastructure/backupServers': (url) => page(many, 20_001, Number(url.searchParams.get('offset'))) });
+    const r = await call('vspc_list_repositories', { company: C2 });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toContain('20000 of 20001');
+    expect(dataOf(await call('vspc_list_repositories')).lookupErrors[0].error).toContain('20000 of 20001');
+  });
 });
 
 describe('vspc_list_stale_backups', () => {

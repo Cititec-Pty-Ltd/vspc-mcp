@@ -54,7 +54,11 @@ function serversIn(api: Api, path: '/infrastructure/backupServers' | '/infrastru
   return cachedValue(api, `owners:${path}`, NAME_CACHE_TTL_MS, () =>
     api
       .all<Row>(path, {}, { maxItems: 20_000 })
-      .then((r) => new Map(r.items.filter((s) => s.instanceUid).map((s) => [lower(s.instanceUid), { name: String(s.name ?? ''), org: lower(s.organizationUid) }])))
+      .then((r) => {
+        // A partial list would drop records without a word, so it counts as a failed lookup (and is not cached).
+        if (!r.complete) throw new Error(`Read only ${r.items.length} of ${r.total} servers from ${path}, so their owners are not all known.`);
+        return new Map(r.items.filter((s) => s.instanceUid).map((s) => [lower(s.instanceUid), { name: String(s.name ?? ''), org: lower(s.organizationUid) }]));
+      })
   );
 }
 
